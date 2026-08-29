@@ -2104,6 +2104,16 @@ def _click_mumu_restart(dialog_hwnd):
     """
     user32 = ctypes.windll.user32
     BM_CLICK = 0x00F5
+    SMTO_ABORTIFHUNG = 0x0002
+    # 绑定签名避免 64 位指针截断；带超时防止挂起对话框阻塞扫描线程
+    try:
+        user32.SendMessageTimeoutW.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_uint),
+        ]
+        user32.SendMessageTimeoutW.restype = ctypes.c_void_p
+    except Exception:
+        pass
     child = None
     while True:
         child = user32.FindWindowExW(dialog_hwnd, child, "Button", None)
@@ -2114,7 +2124,13 @@ def _click_mumu_restart(dialog_hwnd):
             buf = ctypes.create_unicode_buffer(clen + 1)
             user32.GetWindowTextW(child, buf, clen + 1)
             if "重启" in buf.value:
-                user32.SendMessageW(child, BM_CLICK, 0, 0)
+                try:
+                    _r = ctypes.c_uint()
+                    user32.SendMessageTimeoutW(
+                        child, BM_CLICK, 0, 0, SMTO_ABORTIFHUNG, 2000, ctypes.byref(_r)
+                    )
+                except Exception:
+                    user32.PostMessageW(child, BM_CLICK, 0, 0)
                 return True
     return False
 

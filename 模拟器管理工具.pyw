@@ -164,6 +164,42 @@ ntdll = ctypes.windll.ntdll
 
 WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
 
+# P0-4 修复: 绑定关键 API 签名，避免 64 位下指针被截断为 32 位
+try:
+    user32.SendMessageTimeoutW.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_uint),
+    ]
+    user32.SendMessageTimeoutW.restype = ctypes.c_void_p
+    user32.SendMessageW.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    user32.SendMessageW.restype = ctypes.c_void_p
+    user32.EnumWindows.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    user32.EnumWindows.restype = ctypes.c_bool
+    user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint)]
+    user32.GetWindowThreadProcessId.restype = ctypes.c_uint
+    user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+    user32.IsWindowVisible.restype = ctypes.c_bool
+except Exception:
+    pass
+
+SMTO_ABORTIFHUNG = 0x0002  # 目标窗口挂起时立即返回，不永久阻塞
+
+
+def _send_wm_close_safe(hwnd, timeout_ms=3000):
+    """带超时地发送 WM_CLOSE（P0-4: SendMessageW 遇到挂起窗口会永久阻塞定时线程）"""
+    try:
+        result = ctypes.c_uint()
+        user32.SendMessageTimeoutW(
+            hwnd, WM_CLOSE, 0, 0, SMTO_ABORTIFHUNG, timeout_ms, ctypes.byref(result)
+        )
+    except Exception:
+        try:
+            user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+        except Exception:
+            pass
+
 
 class LUID(ctypes.Structure):
     _fields_ = [("LowPart", ctypes.c_ulong), ("HighPart", ctypes.c_long)]
@@ -372,9 +408,14 @@ def scan_emulators_in_background(callback):
     def _scan():
         try:
             procs = _do_scan()
-            callback(procs)
         except Exception:
-            callback([])
+            procs = []
+        # P1 修复: 关闭窗口后主循环已退出，root.after 会抛 RuntimeError；
+        # 回调失败要吞掉，不能让扫描线程带 traceback 暴死
+        try:
+            callback(procs)
+        except RuntimeError:
+            pass
     threading.Thread(target=_scan, daemon=True).start()
 
 
@@ -866,10 +907,10 @@ def graceful_kill_async(on_done, on_status=None, on_progress=None,
                 _status(f"发送关闭信号到 {len(remaining)} 个剩余进程...")
                 _progress(80)
                 for proc in remaining:
-                    # 先发 WM_CLOSE
+                    # 先发 WM_CLOSE（带超时，防止挂起窗口阻塞整个关闭流程）
                     hwnds = get_process_windows(proc['pid'])
                     for hw in hwnds:
-                        user32.SendMessageW(hw, WM_CLOSE, 0, 0)
+                        _send_wm_close_safe(hw)
                     # 再发 taskkill（不带 /F，相当于再发一次 WM_CLOSE）
                     try:
                         subprocess.run(['taskkill', '/PID', str(proc['pid'])],
@@ -1009,6 +1050,52 @@ def is_auto_start_enabled():
         return True
     except Exception:
         return False
+
+
+def cleanup_duplicate_autostart():
+    """P0-1 附带修复: 清理指向本 exe 的其它历史自启项。
+    旧版本可能用过不同条目名注册（残留多个 Run 键 → 开机同时拉起多个进程），
+    启动时把非当前条目名的同类项删掉，只保留 REG_ENTRY_NAME 这一个。"""
+    try:
+        exe_path = os.path.abspath(sys.executable if getattr(sys, 'frozen', False) else sys.argv[0]).lower()
+        if not exe_path.endswith('.exe'):
+            return
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG_KEY_NAME, 0, winreg.KEY_READ)
+        names = []
+        i = 0
+        while True:
+            try:
+                names.append(winreg.EnumValue(key, i)[0])
+                i += 1
+            except OSError:
+                break
+        winreg.CloseKey(key)
+        stale = []
+        for name in names:
+            if name == REG_ENTRY_NAME:
+                continue
+            try:
+                key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG_KEY_NAME, 0, winreg.KEY_READ)
+                val, _ = winreg.QueryValueEx(key, name)
+                winreg.CloseKey(key)
+                if isinstance(val, str) and exe_path in val.lower().replace('/', '\\'):
+                    stale.append(name)
+            except Exception:
+                pass
+        if stale:
+            try:
+                key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG_KEY_NAME, 0, winreg.KEY_SET_VALUE)
+                for name in stale:
+                    try:
+                        winreg.DeleteValue(key, name)
+                    except FileNotFoundError:
+                        pass
+                winreg.CloseKey(key)
+                _log_info(f"已清理 {len(stale)} 个重复的开机自启项: {', '.join(stale)}")
+            except Exception as _e:
+                _log_error("清理重复自启项失败", _e)
+    except Exception:
+        pass
 
 
 def set_auto_start(enable):
@@ -1250,9 +1337,15 @@ class EmulatorShutdownApp:
             _log_info(f"配置加载完成：关闭任务 {len(self.shutdown_tasks)} 个，启动任务 {len(self.launch_tasks)} 个")
 
             # 开机自动恢复最新快照（后台线程，不阻塞主线程）
+            # P0-2 修复: 仅当用户明确开启 "启动时自动恢复快照" 且非首次运行，且经确认后，才允许恢复，
+            # 避免程序每次启动静默用旧快照覆盖真实配置。
             def _bg_restore():
                 try:
                     from ld_instance_manager import list_snapshots, restore_snapshot
+                    # 从工具配置中读取开关（默认关闭，避免静默覆盖真实配置）
+                    _tool_cfg = load_tool_config()
+                    if not _tool_cfg.get("auto_restore_snapshot", False):
+                        return  # 用户未开启自动恢复，跳过
                     snaps = list_snapshots(SNAPSHOT_DIR)
                     if not snaps:
                         return
@@ -2066,8 +2159,16 @@ class EmulatorShutdownApp:
         return _loop
     def _start_task(self, t, color, time_up_fn, update_fn):
         """启动任务（通用逻辑）"""
-        if t["running"] or not t["enabled"]:
+        if t["running"] or not t["enabled"] or t.get("_executing"):
             return
+        # P0 修复: 启动前清除尚未触发的"自动重置到明天"回调，
+        # 防止它与手动重启并存形成双定时循环（同一任务两条线程同时倒计时）
+        if t.get("auto_reset_id"):
+            try:
+                self.root.after_cancel(t["auto_reset_id"])
+            except Exception:
+                pass
+            t["auto_reset_id"] = None
         ts = self._calc_timestamp(t["mode"], t["vars"]["h_spin"], t["vars"]["m_spin"], t["vars"]["cd_spin"])
         if ts is None:
             return
@@ -2144,17 +2245,25 @@ class EmulatorShutdownApp:
         t["auto_reset_id"] = None
         if not t["enabled"]:
             return
+        # P0 修复: 若任务已被手动重启或仍在执行，放弃本次自动重置
+        if t["running"] or t.get("_executing"):
+            return
         try:
             h, m = int(float(t["vars"]["h_spin"].get())), int(float(t["vars"]["m_spin"].get()))
         except (ValueError, TypeError):
             return
-        target = datetime.now().replace(hour=h, minute=m, second=0, microsecond=0) + timedelta(days=1)
+        # P1 修复: 用"今天的目标时刻，若已过则 +1 天"代替"now+1天"，
+        # 防止 after 回调跨过午夜后把下一次执行推到后天（漏跑一整天）
+        now = datetime.now()
+        target = now.replace(hour=h, minute=m, second=0, microsecond=0)
+        if target <= now:
+            target += timedelta(days=1)
         t["target_ts"] = target.timestamp()
         t["running"] = True
         t["thread"] = threading.Thread(target=self._make_loop_fn(t, t["_time_up_fn"], t["_update_fn"]), daemon=True)
         t["thread"].start()
         t["vars"]["act_btn"].config_bg(TEXT_LIGHT); t["vars"]["act_btn"].set_text("||")
-        t["vars"]["st_lbl"].config(text=f"明天 {h:02d}:{m:02d}", fg=status_fg)
+        t["vars"]["st_lbl"].config(text=f"{target.strftime('%m-%d')} {h:02d}:{m:02d}", fg=status_fg)
         self._save_tasks_config()
 
     def _on_en_toggle_generic(self, task, en_var, color):
@@ -2243,7 +2352,9 @@ class EmulatorShutdownApp:
                         t["vars"]["st_lbl"].config(text="关机中...", fg=RED)
                         t["vars"]["act_btn"].config_bg(color); t["vars"]["act_btn"].set_text("▶")
                     elif t["mode"] == "fixed":
-                        t["auto_reset_id"] = self.root.after(2000, lambda: self._auto_reset_task(t, RED, PRIMARY))
+                        # P0 修复: 若执行期间用户已手动重启该任务，跳过自动重置，避免双循环
+                        if not t["running"] and not t.get("_executing"):
+                            t["auto_reset_id"] = self.root.after(2000, lambda: self._auto_reset_task(t, RED, PRIMARY))
                     self._save_tasks_config()
                 self.root.after(0, _ui)
             graceful_kill_async(on_done=_on_done, do_backup=True, do_shutdown=should_shutdown,
@@ -2457,7 +2568,9 @@ class EmulatorShutdownApp:
                             text=f"完成 {ok}/{total}", fg=GREEN if ok == total else YELLOW)
                         self._scan_and_display_instances()
                         if t["mode"] == "fixed":
-                            t["auto_reset_id"] = self.root.after(2000, lambda: self._autoreset_launch(t))
+                            # P0 修复: 执行期间用户已手动重启则跳过自动重置，避免双循环
+                            if not t["running"] and not t.get("_executing"):
+                                t["auto_reset_id"] = self.root.after(2000, lambda: self._autoreset_launch(t))
                         self._save_tasks_config()
                     self.root.after(0, _ui)
                 except Exception as _e_w:
@@ -2784,9 +2897,14 @@ class EmulatorShutdownApp:
 
     def _on_scan_result(self, procs):
         if self._destroyed:
+            self._emu_scan_pending = False
             return
         # 调度到主线程赋值，避免后台线程写共享变量
-        self.root.after(0, lambda p=procs: self._on_scan_result_ui(p))
+        try:
+            self.root.after(0, lambda p=procs: self._on_scan_result_ui(p))
+        except RuntimeError:
+            # 主循环已退出（应用正在关闭）：放弃结果并复位标志
+            self._emu_scan_pending = False
 
     def _on_scan_result_ui(self, procs):
         """在主线程接收扫描结果"""
@@ -3154,39 +3272,54 @@ class EmulatorShutdownApp:
         self._scan_and_display_instances()
 
     def _scan_and_display_instances(self):
-        """扫描并同时显示 LDPlayer + MuMu 实例"""
+        """扫描并同时显示 LDPlayer + MuMu 实例（扫描在后台线程，UI 重建在主线程）"""
         # 防重入：如果正在扫描中，跳过本次调用
         if getattr(self, '_scanning_instances', False):
             return
         self._scanning_instances = True
+        # ---- 路径缺失 → 异步检测（不阻塞主线程）----
+        vms_cfg = self._ld_paths.get("vms_config_dir")
+        if (not vms_cfg or not self._mumu_path) and not getattr(self, '_path_search_running', False):
+            self._path_search_running = True
+            def _search():
+                try:
+                    from ld_instance_manager import auto_detect_paths
+                    detected = auto_detect_paths()
+                    self.root.after(0, lambda: self._apply_detected_paths(detected))
+                finally:
+                    self._path_search_running = False
+            threading.Thread(target=_search, daemon=True).start()
+
+        # P0 修复: scan_instances/check_running_instances/scan_mumu_instances
+        # 内部调用 dnconsole / MuMuManager 子进程，同步执行会冻结 UI 1-3 秒，
+        # 移入后台线程执行，完成后回主线程重建列表
+        _ld_paths_snap = dict(self._ld_paths) if self._ld_paths else {}
+        _mumu_path_snap = self._mumu_path
+        root_after = self.root.after
+
+        def _work():
+            ld_instances, mumu_instances = [], []
+            try:
+                vms = _ld_paths_snap.get("vms_config_dir")
+                if vms:
+                    ld_instances = scan_instances(vms)
+                    check_running_instances(ld_instances, _ld_paths_snap.get("dnconsole"))
+                if _mumu_path_snap and os.path.isfile(_mumu_path_snap):
+                    mumu_instances = scan_mumu_instances(_mumu_path_snap)
+            except Exception as _e:
+                _log_error(f"实例扫描异常: {_e}")
+                ld_instances, mumu_instances = [], []
+            try:
+                root_after(0, lambda: self._display_instances(ld_instances, mumu_instances))
+            except RuntimeError:
+                self._scanning_instances = False
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _display_instances(self, ld_instances, mumu_instances):
+        """在主线程用扫描结果重建实例列表 UI"""
         try:
-                # ---- 扫描 LDPlayer 实例 ----
-            vms_cfg = self._ld_paths.get("vms_config_dir")
-            # 路径缺失 → 异步检测（不阻塞主线程）
-            if not vms_cfg or not self._mumu_path:
-                if not self._path_search_running:
-                    self._path_search_running = True
-                    def _search():
-                        try:
-                            from ld_instance_manager import auto_detect_paths
-                            detected = auto_detect_paths()
-                            self.root.after(0, lambda: self._apply_detected_paths(detected))
-                        finally:
-                            self._path_search_running = False
-                    threading.Thread(target=_search, daemon=True).start()
-                # 用现有路径继续往下（可能为 None），不阻塞主线程等异步结果
-
-            ld_instances = []
-            if vms_cfg:
-                ld_instances = scan_instances(vms_cfg)
-                dnconsole = self._ld_paths.get("dnconsole")
-                check_running_instances(ld_instances, dnconsole)
             self._instances = ld_instances
-
-            # ---- 扫描 MuMu 实例 ----
-            mumu_instances = []
-            if self._mumu_path and os.path.isfile(self._mumu_path):
-                mumu_instances = scan_mumu_instances(self._mumu_path)
             self._mumu_instances = mumu_instances
 
             # ---- 无闪烁重建：隐藏→重建→显示 ----
@@ -4332,23 +4465,36 @@ class EmulatorShutdownApp:
     def _on_mumu_launch_one(self, index):
         """启动单个 MuMu 实例"""
         def _work():
-            from ld_instance_manager import launch_mumu_instance
-            ok, msg = launch_mumu_instance(self._mumu_path, index)
-            result = {"success": ok, "message": msg}
-            if not self._destroyed:
-                self.root.after(0, lambda: self._toast(
-                    "启动结果" if result["success"] else "启动失败", result["message"]))
-                self.root.after(500, self._scan_and_display_instances)
+            try:
+                from ld_instance_manager import launch_mumu_instance
+                ok, msg = launch_mumu_instance(self._mumu_path, index)
+                result = {"success": ok, "message": msg}
+                if not self._destroyed:
+                    self.root.after(0, lambda: self._toast(
+                        "启动结果" if result["success"] else "启动失败", result["message"]))
+                    self.root.after(500, self._scan_and_display_instances)
+            except Exception as _e:
+                _log_error(f"MuMu 启动单个实例异常: idx={index} {_e}")
+                try:
+                    self.root.after(0, lambda e=_e: self._toast("启动失败", str(e), 4000))
+                except RuntimeError:
+                    pass
         threading.Thread(target=_work, daemon=True).start()
 
     def _on_mumu_shutdown_one(self, index):
         """关闭单个 MuMu 实例"""
         def _work():
-
-            ok, msg = shutdown_mumu_instance(self._mumu_path, index)
-            self.root.after(0, lambda succ=ok, m=msg: self._toast(
-                "关闭结果" if succ else "关闭失败", m, 4000))
-            self.root.after(500, self._scan_and_display_instances)
+            try:
+                ok, msg = shutdown_mumu_instance(self._mumu_path, index)
+                self.root.after(0, lambda succ=ok, m=msg: self._toast(
+                    "关闭结果" if succ else "关闭失败", m, 4000))
+                self.root.after(500, self._scan_and_display_instances)
+            except Exception as _e:
+                _log_error(f"MuMu 关闭单个实例异常: idx={index} {_e}")
+                try:
+                    self.root.after(0, lambda e=_e: self._toast("关闭失败", str(e), 4000))
+                except RuntimeError:
+                    pass
         threading.Thread(target=_work, daemon=True).start()
 
     def _on_mumu_launch_all(self):
@@ -4361,26 +4507,36 @@ class EmulatorShutdownApp:
         threads = []
 
         def _launch_one(idx):
-                    from ld_instance_manager import launch_mumu_instance
-                    r_ok, r_msg = launch_mumu_instance(self._mumu_path, idx)
-                    if r_ok:
-                        with success_lock:
-                            success[0] += 1
+            try:
+                from ld_instance_manager import launch_mumu_instance
+                r_ok, r_msg = launch_mumu_instance(self._mumu_path, idx)
+                if r_ok:
+                    with success_lock:
+                        success[0] += 1
+            except Exception as _e:
+                _log_error(f"MuMu 批量启动异常: idx={idx} {_e}")
 
         def _work():
-            for inst in self._mumu_instances:
-                t = threading.Thread(target=_launch_one, args=(inst['index'],), daemon=True)
-                t.start()
-                threads.append(t)
+            try:
+                for inst in self._mumu_instances:
+                    t = threading.Thread(target=_launch_one, args=(inst['index'],), daemon=True)
+                    t.start()
+                    threads.append(t)
+                    try:
+                        delay = int(self.launch_interval_var.get())
+                    except (ValueError, TypeError):
+                        delay = 5
+                    time.sleep(delay)
+                for t in threads:
+                    t.join(timeout=600)
+                self.root.after(0, lambda: self._toast("启动完成", f"成功 {success[0]}/{total}"))
+                self.root.after(500, self._scan_and_display_instances)
+            except Exception as _e:
+                _log_error(f"MuMu 批量启动 worker 异常: {_e}")
                 try:
-                    delay = int(self.launch_interval_var.get())
-                except (ValueError, TypeError):
-                    delay = 5
-                time.sleep(delay)
-            for t in threads:
-                t.join(timeout=600)
-            self.root.after(0, lambda: self._toast("启动完成", f"成功 {success[0]}/{total}"))
-            self.root.after(500, self._scan_and_display_instances)
+                    self.root.after(0, lambda e=_e: self._toast("启动异常", str(e), 4000))
+                except RuntimeError:
+                    pass
 
         threading.Thread(target=_work, daemon=True).start()
 
@@ -4389,16 +4545,25 @@ class EmulatorShutdownApp:
         if not self._mumu_instances:
             return
         def _work():
-
-            total = len(self._mumu_instances)
-            success = 0
-            for inst in self._mumu_instances:
-                ok, msg = shutdown_mumu_instance(self._mumu_path, inst['index'])
-                if ok:
-                    success += 1
-            self.root.after(0, lambda: self._toast(
-                "关闭完成", f"成功 {success}/{total}", 4000))
-            self.root.after(500, self._scan_and_display_instances)
+            try:
+                total = len(self._mumu_instances)
+                success = 0
+                for inst in self._mumu_instances:
+                    try:
+                        ok, msg = shutdown_mumu_instance(self._mumu_path, inst['index'])
+                        if ok:
+                            success += 1
+                    except Exception as _e_one:
+                        _log_error(f"MuMu 批量关闭单实例异常: idx={inst.get('index')} {_e_one}")
+                self.root.after(0, lambda: self._toast(
+                    "关闭完成", f"成功 {success}/{total}", 4000))
+                self.root.after(500, self._scan_and_display_instances)
+            except Exception as _e:
+                _log_error(f"MuMu 批量关闭 worker 异常: {_e}")
+                try:
+                    self.root.after(0, lambda e=_e: self._toast("关闭异常", str(e), 4000))
+                except RuntimeError:
+                    pass
         threading.Thread(target=_work, daemon=True).start()
 
     # ---------- LDPlayer 全部启动/关闭 ----------
@@ -4412,30 +4577,40 @@ class EmulatorShutdownApp:
             messagebox.showerror("错误", "未找到 LDPlayer 命令行工具")
             return
         def _work():
-            total = len(self._instances)
-            success = [0]
-            success_lock = threading.Lock()
-            threads = []
-            for inst in self._instances:
-                t = threading.Thread(target=lambda n=inst['name']: _launch_one(n, dnconsole, success, success_lock), daemon=True)
-                t.start()
-                threads.append(t)
+            try:
+                total = len(self._instances)
+                success = [0]
+                success_lock = threading.Lock()
+                threads = []
+                for inst in self._instances:
+                    t = threading.Thread(target=lambda n=inst['name']: _launch_one(n, dnconsole, success, success_lock), daemon=True)
+                    t.start()
+                    threads.append(t)
+                    try:
+                        delay = int(self.launch_interval_var.get())
+                    except (ValueError, TypeError):
+                        delay = 5
+                    time.sleep(delay)  # 在后台线程 sleep，不阻塞 UI
+                for t in threads:
+                    t.join(timeout=600)
+                self.root.after(0, lambda: self._toast(
+                    "启动完成", f"成功 {success[0]}/{total}", 4000))
+                self.root.after(500, self._scan_and_display_instances)
+            except Exception as _e:
+                _log_error(f"LD 批量启动 worker 异常: {_e}")
                 try:
-                    delay = int(self.launch_interval_var.get())
-                except (ValueError, TypeError):
-                    delay = 5
-                time.sleep(delay)  # 在后台线程 sleep，不阻塞 UI
-            for t in threads:
-                t.join(timeout=600)
-            self.root.after(0, lambda: self._toast(
-                "启动完成", f"成功 {success[0]}/{total}", 4000))
-            self.root.after(500, self._scan_and_display_instances)
+                    self.root.after(0, lambda e=_e: self._toast("启动异常", str(e), 4000))
+                except RuntimeError:
+                    pass
 
         def _launch_one(name, dnconsole, success, lock):
-            ok, msg = launch_instance(dnconsole, name)
-            if ok:
-                with lock:
-                    success[0] += 1
+            try:
+                ok, msg = launch_instance(dnconsole, name)
+                if ok:
+                    with lock:
+                        success[0] += 1
+            except Exception as _e:
+                _log_error(f"LD 批量启动单实例异常: {name} {_e}")
 
         threading.Thread(target=_work, daemon=True).start()
 
@@ -4743,13 +4918,25 @@ _single_instance_mutex = None
 
 
 def ensure_single_instance():
+    """P0-1 修复: 单实例检测原来用 ctypes.get_last_error()，
+    但 kernel32 是普通 windll（未开 use_last_error），拿到的永远是脏值，
+    ERROR_ALREADY_EXISTS(183) 永远检测不到 → 多进程同时启动，
+    造成配置加载 4 次 / 定时任务 4 路并发 / 快照恢复互相争抢文件（Permission denied）。
+    现改用 WinDLL(use_last_error=True) + 句柄签名绑定，检测才真正生效。"""
     global _single_instance_mutex
     try:
-        _single_instance_mutex = kernel32.CreateMutexW(None, False, SINGLE_INSTANCE_MUTEX_NAME)
+        _k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        _k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+        _k32.CreateMutexW.restype = ctypes.c_void_p  # 句柄可能是 64 位，防截断
+        _single_instance_mutex = _k32.CreateMutexW(
+            None, False, SINGLE_INSTANCE_MUTEX_NAME
+        )
         if not _single_instance_mutex:
             return True
         err = ctypes.get_last_error()
-        if err == 183:
+        # 183 = ERROR_ALREADY_EXISTS：已有同名单实例互斥体（另一个进程在运行）
+        # 5   = ERROR_ACCESS_DENIED：互斥体存在但属其他会话（同样视为已在运行）
+        if err in (183, 5):
             return False
         return True
     except Exception:
@@ -4758,9 +4945,26 @@ def ensure_single_instance():
 
 def main():
     try:
+        # P1 修复: 高 DPI 屏幕模糊 — 声明系统级 DPI 感知
+        try:
+            _shcore = ctypes.WinDLL('shcore', use_last_error=False)
+            _shcore.SetProcessDpiAwareness(1)  # Win 8.1+ / Win11
+        except Exception:
+            try:
+                ctypes.windll.user32.SetProcessDPIAware()  # Win 7 兜底
+            except Exception:
+                pass
+
         if not ensure_single_instance():
+            # P0-1 附带修复: 开机自启（--nowindow）触发的重复实例静默退出，
+            # 手动重复打开才提示，避免每次开机弹 N 个警告框
+            if '--nowindow' in sys.argv:
+                sys.exit(0)
             messagebox.showwarning("警告", "程序已经在运行中！\n请勿重复打开。")
             sys.exit(0)
+
+        # P0-1: 清理历史重复自启项，避免开机拉起多个进程
+        cleanup_duplicate_autostart()
 
         no_window = '--nowindow' in sys.argv
 
