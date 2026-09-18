@@ -549,7 +549,7 @@ def save_snapshot(vms_config_dir, multiplayer_config_dir, snapshot_base_dir, mum
 
     timestamp = datetime.now().strftime('%Y-%m-%d_%H-%M-%S')
     snap_dir = os.path.join(snapshot_base_dir, timestamp)
-    _log_error(f"[SNAP] save_snapshot 开始: vms_config_dir={vms_config_dir}, mumu_vms_dir={mumu_vms_dir}")
+    _log_info(f"[SNAP] save_snapshot 开始: vms_config_dir={vms_config_dir}, mumu_vms_dir={mumu_vms_dir}")
     try:
         os.makedirs(snap_dir, exist_ok=True)
 
@@ -565,10 +565,10 @@ def save_snapshot(vms_config_dir, multiplayer_config_dir, snapshot_base_dir, mum
             global_cfg = os.path.join(vms_config_dir, 'leidians.config')
             if os.path.isfile(global_cfg):
                 shutil.copy2(global_cfg, os.path.join(snap_dir, 'leidians.config'))
-        _log_error(f"[SNAP] LDPlayer 实例配置找到 {count} 个")
+        _log_info(f"[SNAP] LDPlayer 实例配置找到 {count} 个")
         if count == 0 and vms_config_dir:
             try:
-                _log_error(f"[SNAP] vms_config_dir 内容: {os.listdir(vms_config_dir)}")
+                _log_info(f"[SNAP] vms_config_dir 内容: {os.listdir(vms_config_dir)}")
             except Exception as _e:
                 pass
 
@@ -581,7 +581,8 @@ def save_snapshot(vms_config_dir, multiplayer_config_dir, snapshot_base_dir, mum
             mumu_snap = os.path.join(snap_dir, "mumu_configs")
             os.makedirs(mumu_snap, exist_ok=True)
             for entry in sorted(os.listdir(mumu_vms_dir)):
-                if not entry.startswith("MuMuPlayer-12.0-"):
+                # 引擎版本会变（12.0 → 15.0），按目录名模式匹配而不是写死版本
+                if not parse_mumu_vm_dir(entry):
                     continue
                 cfg_src = os.path.join(mumu_vms_dir, entry, "configs", "vm_config.json")
                 if os.path.isfile(cfg_src):
@@ -1311,11 +1312,17 @@ def _log_error(context, exc_info=None):
         log_path = os.path.join(_dir, "模拟器管理工具_运行日志.txt")
         if exc_info is None:
             exc_info = traceback.format_exc()
+            # 不在异常上下文里调用时会拿到 "NoneType: None"，别写进日志当噪声
+            if not exc_info or exc_info.strip() == "NoneType: None":
+                exc_info = ""
         elif isinstance(exc_info, BaseException):
             exc_info = f"{type(exc_info).__name__}: {exc_info}"
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         with open(log_path, 'a', encoding='utf-8') as f:
-            f.write(f"[{ts}] [{context}]\n{exc_info}\n---\n")
+            if exc_info:
+                f.write(f"[{ts}] [{context}]\n{exc_info}\n---\n")
+            else:
+                f.write(f"[{ts}] [{context}]\n")
     except Exception as _e:
         pass
 
@@ -1333,6 +1340,225 @@ def _log_info(msg):
             f.write(f"[{ts}] {msg}\n")
     except Exception:
         pass
+
+
+# ============================================================
+# MuMu 路径解析（引擎版本无关）
+# ============================================================
+#
+# MuMu 有两套互不相干的版本号：
+#   * 产品版本 / 安装器版本（如 6.3.0.0，卸载项 DisplayVersion）
+#   * 引擎版本，决定实例目录名和 nx_device 子目录，如 MuMuPlayer-12.0-0、MuMuPlayer-15.0-3
+# 引擎升级后实例目录会从 12.0 变成 15.0，所以任何地方都不能写死版本号。
+
+MUMU_MANAGER_EXE = "MuMuManager.exe"
+
+# MuMuPlayer-<引擎版本>-<实例号>
+_MUMU_VM_DIR_RE = re.compile(r"^MuMuPlayer-(\d+(?:\.\d+)*)-(\d+)$")
+
+
+def parse_mumu_vm_dir(entry):
+    """把实例目录名解析成 (引擎版本元组, 实例号)，不匹配返回 None。
+
+    MuMuPlayer-12.0-0 -> ((12, 0), "0")
+    MuMuPlayer-15.0-3 -> ((15, 0), "3")
+    """
+    m = _MUMU_VM_DIR_RE.match(entry or "")
+    if not m:
+        return None
+    return tuple(int(x) for x in m.group(1).split(".")), m.group(2)
+
+
+def resolve_mumu_manager(path):
+    """把一个"用户/注册表给的路径"解析成 MuMuManager.exe 的完整路径。
+
+    接受 MuMuManager.exe 本身、安装根目录（含 nx_main）、nx_main 目录，
+    或任何浅层包含它的目录。这样界面上就可以让用户直接选文件夹。
+    解析不出来返回 None。
+    """
+    if not path:
+        return None
+    path = str(path).strip().strip('"').strip("'")
+    if os.path.isfile(path):
+        if os.path.basename(path).lower() == MUMU_MANAGER_EXE.lower():
+            return path
+        # 传进来的是同目录下别的 exe（比如 MuMuNxMain.exe）：用它的同目录
+        sibling = os.path.join(os.path.dirname(path), MUMU_MANAGER_EXE)
+        return sibling if os.path.isfile(sibling) else None
+    if not os.path.isdir(path):
+        return None
+    # 标准布局 <安装根>\nx_main\MuMuManager.exe，也兼容直接放在根目录或 shell 下
+    for sub in ("nx_main", "", "shell"):
+        cand = os.path.join(path, sub, MUMU_MANAGER_EXE) if sub \
+            else os.path.join(path, MUMU_MANAGER_EXE)
+        if os.path.isfile(cand):
+            return cand
+    # 兜底：浅层搜索，最多往下 2 层，避免误入大目录
+    base_depth = path.rstrip("\\/").count(os.sep)
+    for root, dirs, files in os.walk(path):
+        if MUMU_MANAGER_EXE in files:
+            return os.path.join(root, MUMU_MANAGER_EXE)
+        if root.rstrip("\\/").count(os.sep) - base_depth >= 2:
+            dirs.clear()
+    return None
+
+
+def find_mumu_vms_dirs(mumu_manager_path=None, install_dir=None):
+    """列出所有可能存放 MuMu 实例的 vms 目录。
+
+    历史上实例既可能放在安装目录下，也可能放在「文档」下（MuMu12、
+    MuMuPlayer-12.0……）。名字会随版本变，所以文档目录直接扫含 mumu 的项。
+    """
+    candidates = []
+    if mumu_manager_path:
+        candidates.append(os.path.dirname(os.path.dirname(mumu_manager_path)))
+    if install_dir:
+        candidates.append(install_dir)
+    docs = os.path.expanduser("~\\Documents")
+    try:
+        for name in os.listdir(docs):
+            if "mumu" in name.lower():
+                candidates.append(os.path.join(docs, name))
+    except Exception:
+        pass
+
+    out, seen = [], set()
+    for base in candidates:
+        if not base:
+            continue
+        vms = os.path.join(base, "vms")
+        key = vms.lower().rstrip("\\/")
+        if key in seen:
+            continue
+        seen.add(key)
+        if os.path.isdir(vms):
+            out.append(vms)
+    return out
+
+
+def find_mumu_instances_on_disk(mumu_manager_path=None, install_dir=None):
+    """磁盘扫描实例目录，返回 [{index, dir, version}, ...]（按实例号去重，保留最高引擎版本）。
+
+    这是 MuMuManager.exe 不可用时的降级路径，必须自己处理版本变化：
+    旧实现写死 "MuMuPlayer-12.0-"，引擎升到 15.0 后就一个实例都扫不到。
+    """
+    by_index = {}
+    for vms in find_mumu_vms_dirs(mumu_manager_path, install_dir):
+        try:
+            entries = os.listdir(vms)
+        except Exception:
+            continue
+        for entry in entries:
+            parsed = parse_mumu_vm_dir(entry)
+            if not parsed:
+                continue
+            version, index = parsed
+            full = os.path.join(vms, entry)
+            if not os.path.isdir(full):
+                continue
+            prev = by_index.get(index)
+            if prev is None or version > prev["version"]:
+                by_index[index] = {"index": index, "dir": full, "version": version}
+    return [by_index[k] for k in sorted(by_index, key=lambda i: int(i))]
+
+
+def find_mumu_instance_dir(index, mumu_manager_path=None, install_dir=None):
+    """按实例号找到实例目录（自动匹配 12.0 / 15.0 等任意引擎版本）"""
+    want = str(index)
+    for item in find_mumu_instances_on_disk(mumu_manager_path, install_dir):
+        if item["index"] == want:
+            return item["dir"]
+    return None
+
+
+# 安装器写入的目录值名。卸载项用的是 InstallLocation，
+# 旧代码只试了 InstallPath/Path/InstallDir，所以一直读不到安装目录。
+_MUMU_INSTALL_VALUE_NAMES = ("InstallLocation", "InstallPath", "Path", "InstallDir", "InstDir")
+
+
+def _read_mumu_key_location(hkey, subkey):
+    """读一个注册表键里的安装目录并解析出 MuMuManager.exe，失败返回 None"""
+    try:
+        key = winreg.OpenKey(hkey, subkey, 0, winreg.KEY_READ)
+    except Exception:
+        return None
+    try:
+        for val_name in _MUMU_INSTALL_VALUE_NAMES:
+            try:
+                val, _ = winreg.QueryValueEx(key, val_name)
+            except OSError:
+                continue
+            if not val:
+                continue
+            resolved = resolve_mumu_manager(val)
+            if resolved:
+                return resolved
+        # 卸载命令里通常带着安装目录：<root>\uninstall.exe
+        try:
+            uninstall, _ = winreg.QueryValueEx(key, "UninstallString")
+        except OSError:
+            uninstall = None
+        if uninstall:
+            resolved = resolve_mumu_manager(
+                os.path.dirname(uninstall.strip().strip('"').strip("'")))
+            if resolved:
+                return resolved
+    finally:
+        try:
+            winreg.CloseKey(key)
+        except Exception:
+            pass
+    return None
+
+
+def detect_mumu_from_registry():
+    """从注册表定位 MuMuManager.exe
+
+    先试已知键，再遍历卸载项按名字里的 mumu 匹配 —— 这样产品改名或
+    换版本（MuMuPlayer-12.0 → 新版）后依然能找到。
+    """
+    explicit = [
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MuMuPlayer"),
+        (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MuMuPlayer"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Netease\MuMu"),
+        (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Netease\MuMu"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Netease\MuMuPlayer-12.0"),
+        (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Netease\MuMuPlayer-12.0"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Netease\MuMuPlayer-12.0"),
+    ]
+    for hkey, subkey in explicit:
+        found = _read_mumu_key_location(hkey, subkey)
+        if found:
+            return found
+
+    uninstall_roots = [
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+    ]
+    for hkey, base in uninstall_roots:
+        try:
+            root_key = winreg.OpenKey(hkey, base, 0, winreg.KEY_READ)
+        except Exception:
+            continue
+        try:
+            sub_count = winreg.QueryInfoKey(root_key)[0]
+            for i in range(sub_count):
+                try:
+                    name = winreg.EnumKey(root_key, i)
+                except OSError:
+                    continue
+                if "mumu" not in name.lower():
+                    continue
+                found = _read_mumu_key_location(hkey, base + "\\" + name)
+                if found:
+                    return found
+        finally:
+            try:
+                winreg.CloseKey(root_key)
+            except Exception:
+                pass
+    return None
 
 
 # 常见 MuMu 安装路径
@@ -1356,18 +1582,28 @@ def auto_detect_mumu():
     """
     result = {"manager_path": None, "cli_path": None, "install_dir": None, "found": False}
 
-    # 1. 搜索 MuMuManager.exe 在已知安装路径
+    def _finish(path, install_dir):
+        result["manager_path"] = path
+        result["install_dir"] = install_dir
+        result["found"] = True
+        cli = os.path.join(install_dir, "nx_main", "mumu-cli.exe")
+        if os.path.isfile(cli):
+            result["cli_path"] = cli
+        return result
+
+    # 1. 先查注册表：安装器会把安装目录写在卸载项的 InstallLocation 里，
+    # 这是唯一"权威且瞬时"的来源（约 1ms）。放在最前面，避免为了一个
+    # 已知结果先跑十几秒的 PowerShell/WMIC 查询和全盘遍历。
+    found = detect_mumu_from_registry()
+    if found:
+        return _finish(found, os.path.dirname(os.path.dirname(found)))
+
+    # 2. 已知安装路径
     for p in MUMU_PATHS_CANDIDATES:
         if os.path.isfile(p):
-            result["manager_path"] = p
-            result["install_dir"] = os.path.dirname(os.path.dirname(p))
-            result["found"] = True
-            cli = os.path.join(result["install_dir"], "nx_main", "mumu-cli.exe")
-            if os.path.isfile(cli):
-                result["cli_path"] = cli
-            return result
+            return _finish(p, os.path.dirname(os.path.dirname(p)))
 
-    # 1b. 从运行中的进程获取路径
+    # 3. 从运行中的进程获取路径
     try:
         r = subprocess.run(
             ["powershell", "-NoProfile", "-Command",
@@ -1378,10 +1614,7 @@ def auto_detect_mumu():
         for line in r.stdout.strip().split('\n'):
             line = line.strip()
             if line.lower().endswith('mumumanager.exe') and os.path.isfile(line):
-                result["manager_path"] = line
-                result["install_dir"] = os.path.dirname(os.path.dirname(line))
-                result["found"] = True
-                return result
+                return _finish(line, os.path.dirname(os.path.dirname(line)))
     except Exception as _e:
         pass
     # wmic 备用
@@ -1394,83 +1627,22 @@ def auto_detect_mumu():
         for line in r.stdout.strip().split('\n'):
             line = line.strip()
             if line.lower().endswith('mumumanager.exe') and os.path.isfile(line):
-                result["manager_path"] = line
-                result["install_dir"] = os.path.dirname(os.path.dirname(line))
-                result["found"] = True
-                return result
+                return _finish(line, os.path.dirname(os.path.dirname(line)))
     except Exception as _e:
         pass
 
-    # 1c. 从注册表搜索
-    reg_paths = [
-        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Netease\MuMu"),
-        (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Netease\MuMu"),
-        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Netease\MuMuPlayer-12.0"),
-        (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Netease\MuMuPlayer-12.0"),
-        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Netease\MuMuPlayer-12.0"),
-        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MuMuPlayer"),
-        (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MuMuPlayer"),
-        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MuMu"),
-        (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MuMu"),
-    ]
-    for hkey, subkey in reg_paths:
-        try:
-            key = winreg.OpenKey(hkey, subkey, 0, winreg.KEY_READ)
-        except Exception as _e:
-            pass
-            continue
-        try:
-            for val_name in ['InstallPath', 'Path', 'InstallDir', '']:
-                try:
-                    val, _ = winreg.QueryValueEx(key, val_name)
-                    if val and os.path.isdir(val):
-                        # 搜索 nx_main/MuMuManager.exe
-                        for sub in ['', 'nx_main', 'shell']:
-                            mgr = os.path.join(val, sub, 'MuMuManager.exe')
-                            if os.path.isfile(mgr):
-                                result["manager_path"] = mgr
-                                result["install_dir"] = val
-                                result["found"] = True
-                                return result
-                        # 搜索整个目录
-                        for root, dirs, files in os.walk(val):
-                            if "MuMuManager.exe" in files:
-                                result["manager_path"] = os.path.join(root, "MuMuManager.exe")
-                                result["install_dir"] = val
-                                result["found"] = True
-                                return result
-                            # 限制深度为最多 3 级子目录（用 normpath 消除尾部 \\ 和 \\.\\ 的影响）
-                            norm_root = os.path.normpath(root)
-                            norm_val = os.path.normpath(val)
-                            if norm_root.count(os.sep) - norm_val.count(os.sep) >= 3:
-                                dirs.clear()
-                except FileNotFoundError:
-                    continue
-        finally:
-            try:
-                winreg.CloseKey(key)
-            except Exception as _e:
-                pass
-
-    # 2. 遍历所有盘符搜索 MuMuManager.exe（不预设目录名，覆盖任意安装路径）
+    # 4. 最后的兜底：遍历所有盘符搜索 MuMuManager.exe（不预设目录名，覆盖任意安装路径）
     for drive in _get_all_drives():
         for root, dirs, files in os.walk(drive):
+            # 名字里带 mumu 的目录优先下探，让非常规安装路径也能很快命中，
+            # 不必等遍历完整个盘
+            dirs.sort(key=lambda d: 0 if "mumu" in d.lower() else 1)
             if "MuMuManager.exe" in files:
                 fp = os.path.join(root, "MuMuManager.exe")
-                result["manager_path"] = fp
                 # install_dir 是 nx_main 的上一级
-                mgr_dir = os.path.dirname(root)
                 if os.path.basename(root) == "nx_main":
-                    result["install_dir"] = mgr_dir
-                else:
-                    result["install_dir"] = root
-                result["found"] = True
-                cli = os.path.join(result["install_dir"], "nx_main", "mumu-cli.exe")
-                if not os.path.isfile(cli):
-                    cli = os.path.join(root, "mumu-cli.exe")
-                if os.path.isfile(cli):
-                    result["cli_path"] = cli
-                return result
+                    return _finish(fp, os.path.dirname(root))
+                return _finish(fp, root)
             # 限制深度 5 层，避免扫到 system32 等深层目录
             depth = root.replace(drive, "").count(os.sep)
             if depth >= 5:
@@ -1571,78 +1743,59 @@ def scan_mumu_instances(mumu_manager_path):
                     "root": False,
                 })
             instances.sort(key=lambda x: int(x["index"]) if str(x["index"]).isdigit() else 0)
-            # 补充 vm_config.json 里的 CPU/内存/Root
+            # 补充 vm_config.json 里的 CPU/内存/Root。
+            # 实例目录名里带引擎版本（12.0 / 15.0 …），必须按实例号去查目录，
+            # 拼死 "MuMuPlayer-12.0-{index}" 在引擎升级后就永远读不到配置。
+            dir_map = {item["index"]: item["dir"]
+                       for item in find_mumu_instances_on_disk(mumu_manager_path, install_dir)}
             for inst in instances:
-                for dir_candidate in [os.path.join(install_dir, "vms"),
-                                      os.path.join(user_docs, "MuMu12", "vms"),
-                                      os.path.join(user_docs, "MuMuPlayer-12.0", "vms")]:
-                    cfg = os.path.join(dir_candidate, f"MuMuPlayer-12.0-{inst['index']}", "configs", "vm_config.json")
-                    if os.path.isfile(cfg):
-                        try:
-                            with open(cfg, 'r', encoding='utf-8') as f:
-                                vm = json.load(f).get("vm", {})
-                                inst["cpu"] = vm.get("cpu", "?")
-                                inst["memory"] = vm.get("memory", "?")
-                                inst["root"] = vm.get("root", "").lower() == "true"
-                        except Exception as _e:
-                            pass
-                        break
+                inst_dir = dir_map.get(str(inst["index"]))
+                if not inst_dir:
+                    continue
+                cfg = os.path.join(inst_dir, "configs", "vm_config.json")
+                if os.path.isfile(cfg):
+                    try:
+                        with open(cfg, 'r', encoding='utf-8') as f:
+                            vm = json.load(f).get("vm", {})
+                            inst["cpu"] = vm.get("cpu", "?")
+                            inst["memory"] = vm.get("memory", "?")
+                            inst["root"] = vm.get("root", "").lower() == "true"
+                    except Exception as _e:
+                        pass
+            _log_info(f"[MUMU_SCAN] MuMuManager 返回 {len(instances)} 个实例")
             return instances
     except Exception as e:
         _log_error(f"[MUMU_SCAN] MuMuManager 整体异常: {e}")
 
     # ========== 第2招：磁盘扫描（MuMuManager 不可用时降级）==========
-    vms_candidates = []
-    # 安装目录下的 vms
-    inst_vms = os.path.join(install_dir, "vms")
-    if os.path.isdir(inst_vms):
-        vms_candidates.append(inst_vms)
-    # 用户文档下的 vms
-    for sub in ["MuMu12", "MuMuPlayer-12.0"]:
-        p = os.path.join(user_docs, sub, "vms")
-        if os.path.isdir(p):
-            vms_candidates.append(p)
-
+    # 旧实现写死 "MuMuPlayer-12.0-" 前缀和固定的 vms 目录列表，
+    # 引擎升到 15.0 之后一个实例都扫不到，这里改成按目录名模式匹配。
     instances = []
-    seen_indices = set()
-    for vms_dir in vms_candidates:
-        for entry in sorted(os.listdir(vms_dir)):
-            if not entry.startswith("MuMuPlayer-12.0-"):
-                continue
-            inst_dir = os.path.join(vms_dir, entry)
-            if not os.path.isdir(inst_dir):
-                continue
+    for item in find_mumu_instances_on_disk(mumu_manager_path, install_dir):
+        inst_dir = item["dir"]
+        idx = item["index"]
+        vm_cfg = {}
+        cfg_path = os.path.join(inst_dir, "configs", "vm_config.json")
+        if os.path.isfile(cfg_path):
             try:
-                idx = entry.split("-")[-1]
+                with open(cfg_path, 'r', encoding='utf-8') as f:
+                    vm_cfg = json.load(f)
             except Exception as _e:
                 pass
-                continue
-            if idx in seen_indices:
-                continue
-            seen_indices.add(idx)
+        vm = vm_cfg.get("vm", {})
+        instances.append({
+            "index": idx,
+            "name": f"MuMu-{idx}",
+            "running": False,
+            "android_running": False,
+            "hyperv": vm.get("hyperv", "").lower() == "true",
+            "disk_size": 0,
+            "cpu": vm.get("cpu", "?"),
+            "memory": vm.get("memory", "?"),
+            "root": vm.get("root", "").lower() == "true",
+        })
 
-            vm_cfg = {}
-            cfg_path = os.path.join(inst_dir, "configs", "vm_config.json")
-            if os.path.isfile(cfg_path):
-                try:
-                    with open(cfg_path, 'r', encoding='utf-8') as f:
-                        vm_cfg = json.load(f)
-                except Exception as _e:
-                    pass
-            vm = vm_cfg.get("vm", {})
-            instances.append({
-                "index": idx,
-                "name": f"MuMu-{idx}",
-                "running": False,
-                "android_running": False,
-                "hyperv": vm.get("hyperv", "").lower() == "true",
-                "disk_size": 0,
-                "cpu": vm.get("cpu", "?"),
-                "memory": vm.get("memory", "?"),
-                "root": vm.get("root", "").lower() == "true",
-            })
-
-    _log_error(f"[MUMU_SCAN] 磁盘扫描发现 {len(instances)} 个实例")
+    _log_info(f"[MUMU_SCAN] 磁盘扫描发现 {len(instances)} 个实例")
     return instances
 
 

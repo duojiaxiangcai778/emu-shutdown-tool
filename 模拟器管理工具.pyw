@@ -6,7 +6,7 @@
 - 新增优化：优雅关闭（WM_CLOSE → 超时 → 强制）、自动关机、配置备份
 - 新增：雷电模拟器实例管理（自动探测路径、设置编辑、间隔启动、配置快照）
 - 新增：环境检测模块（Hyper-V/VMP/VBS 检测 + 一键修复）
-- 暗色主题（Dark Theme）— 靛蓝/紫色主色调
+- 浅色工作台主题 — 蓝色主色调
 """
 
 import ctypes
@@ -57,10 +57,18 @@ WM_CLOSE = 0x0010
 
 # -------------------- 日志 --------------------
 import traceback as _traceback
+from collections import deque as _deque
+from pathlib import Path as _Path
+
+LOG_BUFFER_MAX = 2000          # 日志面板最多保留的行数
+LOG_FILE_MAX_BYTES = 1_048_576  # 超过 1MB 截断，保留后半段
 
 _LOG_FILE = None
-_LOG_BUFFER = []   # 内存缓冲，关闭时一次性写入
+_LOG_PENDING = []                        # 已记录但尚未落盘的部分
+_LOG_BUFFER = _deque(maxlen=LOG_BUFFER_MAX)  # 供日志面板显示，有界，防止无限增长
+_LOG_TOTAL = 0                           # 历史累计条数（单调递增），面板据此算增量
 _LOG_BUFFER_LOCK = threading.Lock()
+
 
 def _get_log_path():
     global _LOG_FILE
@@ -68,17 +76,25 @@ def _get_log_path():
         return _LOG_FILE
     try:
         if getattr(sys, 'frozen', False):
-            _dir = os.path.dirname(os.path.abspath(sys.executable))
+            _LOG_FILE = _Path(sys.executable).parent / "模拟器管理工具_运行日志.txt"
         else:
-            _dir = os.path.dirname(os.path.abspath(__file__))
-        _LOG_FILE = os.path.join(_dir, "模拟器管理工具_运行日志.txt")
+            _LOG_FILE = _Path(__file__).parent / "模拟器管理工具_运行日志.txt"
     except Exception:
-        _LOG_FILE = "模拟器管理工具_运行日志.txt"
+        _LOG_FILE = _Path("模拟器管理工具_运行日志.txt")
     return _LOG_FILE
 
 
+def _log_append(entry):
+    """线程安全追加一条日志：一份等待落盘，一份留给界面显示"""
+    global _LOG_TOTAL
+    with _LOG_BUFFER_LOCK:
+        _LOG_PENDING.append(entry)
+        _LOG_BUFFER.append(entry)
+        _LOG_TOTAL += 1
+
+
 def _log_error(context, exc_info=None):
-    """记录错误到内存缓冲，关闭时写入日志文件"""
+    """记录错误"""
     try:
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         if exc_info is None:
@@ -87,22 +103,20 @@ def _log_error(context, exc_info=None):
                 exc_info = ""  # 无异常时不要垃圾
         elif isinstance(exc_info, BaseException):
             exc_info = f"{type(exc_info).__name__}: {exc_info}"
-        with _LOG_BUFFER_LOCK:
-            if exc_info:
-                _LOG_BUFFER.append(f"[{ts}] [{context}]\n{exc_info}\n---\n")
-            else:
-                _LOG_BUFFER.append(f"[{ts}] [{context}]\n")
-    except Exception as _e:
+        if exc_info:
+            _log_append(f"[{ts}] [{context}]\n{exc_info}\n---\n")
+        else:
+            _log_append(f"[{ts}] [{context}]\n")
+    except Exception:
         pass
 
 
 def _log_info(msg):
-    """记录一般信息到内存缓冲"""
+    """记录一般信息"""
     try:
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        with _LOG_BUFFER_LOCK:
-            _LOG_BUFFER.append(f"[{ts}] {msg}\n")
-    except Exception as _e:
+        _log_append(f"[{ts}] {msg}\n")
+    except Exception:
         pass
 
 
@@ -110,33 +124,38 @@ def _log_warn(msg):
     """记录警告信息（不致命但需关注）"""
     try:
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        with _LOG_BUFFER_LOCK:
-            _LOG_BUFFER.append(f"[{ts}] ⚠ {msg}\n")
+        _log_append(f"[{ts}] ⚠ {msg}\n")
     except Exception:
         pass
 
 
 def _flush_log():
-    """将缓冲写入日志文件（追加模式），自动控制日志文件大小"""
+    """把尚未落盘的日志追加写入文件，并控制文件大小。
+
+    只写新增部分。旧实现每次都把整个缓冲重新追加一遍且从不清理缓冲，
+    于是主线程每 50 秒要写一次越来越长的文件，运行越久卡顿越明显。
+    """
     with _LOG_BUFFER_LOCK:
-        if not _LOG_BUFFER:
+        if not _LOG_PENDING:
             return
-        content = "".join(_LOG_BUFFER)
+        count = len(_LOG_PENDING)
+        content = "".join(_LOG_PENDING)
     try:
         log_path = _get_log_path()
         # 仅在文件不存在或为空时写入 header
-        need_header = not os.path.isfile(log_path) or os.path.getsize(log_path) == 0
+        need_header = (not log_path.is_file()) or log_path.stat().st_size == 0
         header = f"\n模拟器管理工具 v4.3 运行日志\n{'=' * 50}\n" if need_header else ""
-        with open(log_path, 'a', encoding='utf-8') as f:
+        with log_path.open("a", encoding="utf-8") as f:
             f.write(header + content)
-        # 再检查文件大小，超过 1MB 时截断保留后半段
-        if os.path.isfile(log_path) and os.path.getsize(log_path) > 1_048_576:
-            with open(log_path, 'r', encoding='utf-8') as f:
-                old = f.read()
-            with open(log_path, 'w', encoding='utf-8') as f:
-                f.write(old[-524288:])  # 保留最后 500KB
-    except Exception as _e:
-        pass
+        # 超过 1MB 时截断，保留最后 500KB
+        if log_path.is_file() and log_path.stat().st_size > LOG_FILE_MAX_BYTES:
+            old = log_path.read_text(encoding="utf-8", errors="replace")
+            log_path.write_text(old[-LOG_FILE_MAX_BYTES // 2:], encoding="utf-8")
+    except Exception:
+        return  # 写失败则保留待写内容，下次再试
+    # 只移除确实写成功的部分：写入期间可能又有新日志进来
+    with _LOG_BUFFER_LOCK:
+        del _LOG_PENDING[:count]
 
 # -------------------- 关机常量 --------------------
 
@@ -355,29 +374,68 @@ def _get_icon_path():
 
 
 # ============================================================
-# 配色方案 — 浅色工作台主题
+# 配色方案 — Windows 11 浅色（Fluent Light）
 # ============================================================
-PRIMARY     = "#2563EB"   # 蓝色主操作
-ACCENT      = "#0EA5E9"   # 青蓝强调
-BG          = "#F3F6FA"   # 页面背景
-CARD        = "#FFFFFF"   # 内容背景
-TEXT        = "#172033"   # 主文字
-TEXT_SUB    = "#5B6578"   # 次要文字
-TEXT_LIGHT  = "#8A94A6"   # 占位/装饰
-BORDER      = "#DCE3EE"   # 边框
-GREEN       = "#22C55E"   # 成功绿
-RED         = "#EF4444"   # 错误红
-YELLOW      = "#F59E0B"   # 警告琥珀
-BG_LIGHT    = "#F7F9FC"   # 输入框背景
+BG          = "#F3F3F3"   # 窗口底色
+CARD        = "#FFFFFF"   # 卡片 / 面板
+CARD_TOP    = "#FFFFFF"   # 顶部栏
+CARD_SUBTLE = "#FAFAFA"   # 次级表面（分组头、列表行）
+BG_LIGHT    = "#F7F7F7"   # 输入框 / 次级填充
+INPUT_BG    = "#FFFFFF"   # 输入框内部
+TEXT_AREA   = "#FAFAFA"   # 日志 / 详情文本区
+SEGMENT_BG  = "#EDEDED"   # 分段控件槽底
 
-# 扩展色
-ORANGE_LIGHT  = "#64748B"
-ORANGE_DARK   = "#475569"
+TEXT        = "#1A1A1A"   # 主文字
+TEXT_SUB    = "#616161"   # 次要文字
+TEXT_LIGHT  = "#8A8A8A"   # 弱化文字（同时用作幽灵按钮）
+BORDER      = "#E0E0E0"   # 边框 / 分隔线
+BORDER_LIT  = "#C8C8C8"   # 高亮边框
+
+PRIMARY       = "#0067C0"   # 主色（Windows 11 accent blue）
+PRIMARY_HOVER = "#1A7BD1"
+PRIMARY_PRESS = "#005BA1"
+PRIMARY_DIM   = "#4A90D9"
+ACCENT        = "#0F7B8A"   # 青绿（MuMu / 路径分组）
+ACCENT_DIM    = "#0B5F6B"
+GREEN         = "#0F7B0F"   # 成功
+GREEN_DIM     = "#0A5C0A"
+RED           = "#C42B1C"   # 危险
+RED_DIM       = "#9E2214"
+YELLOW        = "#9D5D00"   # 警告
+
+WHITE       = "#FFFFFF"
+SURFACE_ALT = "#F0F0F0"   # 中性按钮悬停
+
+# toast 通知
+TOAST_BG       = WHITE
+TOAST_TITLE_BG = BG_LIGHT
+TOAST_FG       = TEXT
+TOAST_SUB_FG   = TEXT_SUB
 
 # 兼容旧变量名
-MI_ORANGE     = PRIMARY
-MI_ORANGE_LT  = ORANGE_LIGHT
-MI_ORANGE_DK  = ORANGE_DARK
+SLATE        = WHITE       # 中性按钮 → 白底描边
+SLATE_DARK   = SURFACE_ALT
+ORANGE_LIGHT = SLATE
+ORANGE_DARK  = SLATE_DARK
+MI_ORANGE    = PRIMARY
+MI_ORANGE_LT = SLATE
+MI_ORANGE_DK = SLATE_DARK
+
+# 悬停色：浅色主题下加深而非提亮
+HOVER_COLORS = {
+    PRIMARY:     PRIMARY_HOVER,
+    PRIMARY_DIM: "#6EA6DC",
+    ACCENT:      "#128F9F",
+    ACCENT_DIM:  "#0E93A5",
+    GREEN:       "#148C14",
+    GREEN_DIM:   "#0D700D",
+    RED:         "#D63A29",
+    RED_DIM:     "#B73325",
+    YELLOW:      "#B86E00",
+    SLATE:       SURFACE_ALT,
+    SLATE_DARK:  SURFACE_ALT,
+    TEXT_LIGHT:  SURFACE_ALT,
+}
 
 
 # ============================================================
@@ -1145,12 +1203,52 @@ def _lighten_color(hex_color, factor=0.15):
         return hex_color
 
 
-class RoundedButton(tk.Frame):
-    """自绘按钮（Frame + Label，带字体缓存和悬停效果）"""
+def _format_mumu_memory(value):
+    """MuMu 的 vm_config 用 GB 记内存（LDPlayer 用 MB），显示时要区分。
 
-    _font_cache = {}     # cache_key -> (linespace,)
-    _shared_fonts = {}   # cache_key -> tkinter Font object (persistent)
-    _text_width_cache = {}  # (cache_key, text) -> pixel width
+    没有哪个实例的内存小于 64，所以小数按 GB、大数按 MB 处理，
+    这样即使哪天写法从 "6" 变成 "6144" 也不会显示成 "6144G" 或 "6M"。
+    """
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    if num < 64:
+        return f"{int(round(num))}G" if abs(num - round(num)) < 0.05 else f"{num:g}G"
+    return f"{int(num)}M"
+
+
+def _darken_color(hex_color, factor=0.14):
+    """将十六进制颜色调暗 factor（0-1）。浅色主题的悬停态是加深而不是提亮"""
+    try:
+        r = int(hex_color[1:3], 16)
+        g = int(hex_color[3:5], 16)
+        b = int(hex_color[5:7], 16)
+        r = max(0, int(r * (1 - factor)))
+        g = max(0, int(g * (1 - factor)))
+        b = max(0, int(b * (1 - factor)))
+        return f"#{r:02x}{g:02x}{b:02x}"
+    except Exception:
+        return hex_color
+
+
+class RoundedButton(tk.Canvas):
+    """Windows 11 风格圆角按钮。
+
+    保持与旧实现一致的公开 API（set_text / config_bg / config(command=...)），
+    因此所有既有调用点不需要改动。填充色自动决定视觉层级：
+    深色 → 实心按钮；白色/中性色 → 白底描边；TEXT_LIGHT → 灰底忙碌态。
+    """
+
+    _font_cache = {}
+    _shared_fonts = {}
+    _text_width_cache = {}
+
+    # 这些底色属于"浅底"，需要描边 + 深色文字，否则白字看不见
+    _LIGHT_FILLS = {WHITE, SLATE, SLATE_DARK, SURFACE_ALT, CARD, CARD_SUBTLE,
+                    BG_LIGHT, "#FFFFFF", "#F0F0F0", "#F7F7F7", "#EDEDED"}
+
+    RADIUS = 6
 
     @classmethod
     def _get_shared_font(cls, font_spec):
@@ -1159,96 +1257,314 @@ class RoundedButton(tk.Frame):
             cls._shared_fonts[cache_key] = Font(font=font_spec)
         return cls._shared_fonts[cache_key]
 
-    def __init__(self, parent, text, command=None, bg=MI_ORANGE, fg="white",
-                 font=None, padx=16, pady=6, hover_bg=None, **kwargs):
+    @classmethod
+    def _auto_variant(cls, bg):
+        """没显式指定 variant 时按底色推断视觉层级"""
+        if bg == TEXT_LIGHT:
+            return "outline"          # 忙碌 / 次要
+        if bg in cls._LIGHT_FILLS:
+            return "outline"          # 白底描边
+        return "filled"
+
+    def __init__(self, parent, text, command=None, bg=PRIMARY, fg=None,
+                 font=None, padx=14, pady=5, hover_bg=None, variant=None, **kwargs):
         self._cmd = command
-        self._bg = bg
-        self._fg = fg
-        self._hover_bg = hover_bg or self._default_hover(bg)
         self._text = text
         self._font = font or ("Microsoft YaHei", 10)
+        self._variant = variant
 
         cache_key = str(self._font)
-        # 缓存行高（只需一次 Font 查询）
         if cache_key not in self._font_cache:
             try:
                 _f = self._get_shared_font(self._font)
-                self._font_cache[cache_key] = (_f.metrics("linespace"),)
+                self._font_cache[cache_key] = _f.metrics("linespace")
             except Exception:
-                self._font_cache[cache_key] = (20,)
-        th = self._font_cache[cache_key][0]
+                self._font_cache[cache_key] = 20
+        th = self._font_cache[cache_key]
 
-        # 缓存按钮文本像素宽度（避免重复创建 Font）
-        tw_cache_key = (cache_key, text)
-        if tw_cache_key not in self._text_width_cache:
+        tw_key = (cache_key, text)
+        if tw_key not in self._text_width_cache:
             try:
                 _f = self._get_shared_font(self._font)
-                self._text_width_cache[tw_cache_key] = _f.measure(text)
+                self._text_width_cache[tw_key] = _f.measure(text)
             except Exception:
-                self._text_width_cache[tw_cache_key] = 60
-        tw = self._text_width_cache[tw_cache_key]
+                self._text_width_cache[tw_key] = 60
+        tw = self._text_width_cache[tw_key]
 
-        w = tw + padx * 2 + 10
-        h = th + pady * 2 + 6
+        # 父容器底色：圆角外的像素必须和父容器一致，否则会露出方块
+        try:
+            parent_bg = parent.cget("bg")
+        except Exception:
+            parent_bg = BG
 
-        super().__init__(parent, width=w, height=h, bg=bg,
-                         highlightthickness=1, highlightbackground=bg,
-                         bd=0, cursor="hand2", **kwargs)
-        self.pack_propagate(False)
+        w = tw + padx * 2 + 12
+        h = max(th + pady * 2 + 8, 22)
 
-        self._label = tk.Label(self, text=text, font=self._font,
-                               bg=bg, fg=fg, cursor="hand2")
-        self._label.place(relx=0.5, rely=0.5, anchor="center")
+        super().__init__(parent, width=w, height=h, bg=parent_bg,
+                         highlightthickness=0, bd=0, cursor="hand2", **kwargs)
+        self._parent_bg = parent_bg
 
-        self.bind("<Button-1>", self._on_click)
-        self._label.bind("<Button-1>", self._on_click)
+        self._apply_color(bg, hover_bg)
+
+        self._shape = None
+        self._text_id = None
+        self._pressed = False
+        self._redraw()
+
+        self.bind("<Button-1>", self._on_press)
+        self.bind("<ButtonRelease-1>", self._on_release)
         self.bind("<Enter>", self._on_enter)
-        self._label.bind("<Enter>", self._on_enter)
         self.bind("<Leave>", self._on_leave)
-        self._label.bind("<Leave>", self._on_leave)
+        self.bind("<Configure>", lambda e: self._redraw())
 
-    @staticmethod
-    def _default_hover(bg_color):
-        """根据按钮背景色自动推断合适的悬停颜色"""
-        light_map = {
-            "#6366F1": "#818CF8",  # 靛蓝/紫色
-            "#818CF8": "#A5B4FC",  # 浅靛蓝
-            "#22C55E": "#4ADE80",  # 绿
-            "#EF4444": "#F87171",  # 红
-            "#F59E0B": "#FBBF24",  # 黄
-            "#6B7280": "#9CA3AF",  # 灰
-            "#4F46E5": "#6366F1",  # 深靛蓝
-        }
-        return light_map.get(bg_color, _lighten_color(bg_color))
+    # ---------- 内部绘制 ----------
 
-    def _on_click(self, event):
-        if self._cmd:
+    def _apply_color(self, bg, hover_bg=None, variant=None):
+        v = variant or self._variant or self._auto_variant(bg)
+        self._bg = bg
+        if v == "outline":
+            self._fill = bg if bg in self._LIGHT_FILLS else WHITE
+            self._text_color = TEXT
+            self._outlined = True
+        elif v == "outline-danger":
+            self._fill, self._text_color, self._outlined = WHITE, RED, True
+        elif v == "outline-success":
+            self._fill, self._text_color, self._outlined = WHITE, GREEN, True
+        elif v == "ghost":
+            # 不填充，只留文字，用于"取消/关闭"这类最弱的操作
+            self._fill, self._text_color, self._outlined = None, TEXT_SUB, False
+        else:  # filled
+            self._fill, self._text_color, self._outlined = bg, WHITE, False
+        if hover_bg:
+            self._hover_fill = hover_bg
+        elif self._outlined or self._fill is None:
+            self._hover_fill = SURFACE_ALT
+        else:
+            # 浅色主题的悬停是加深；未登记的颜色按明度自己推
+            self._hover_fill = HOVER_COLORS.get(self._fill) or _darken_color(self._fill)
+        self._press_fill = _darken_color(self._hover_fill, 0.10)
+
+    def _rounded_points(self, x1, y1, x2, y2, r):
+        """圆角矩形的多边形控制点（配合 smooth=True 得到圆角）"""
+        return [
+            x1 + r, y1, x2 - r, y1, x2, y1,
+            x2, y1 + r, x2, y2 - r, x2, y2,
+            x2 - r, y2, x1 + r, y2, x1, y2,
+            x1, y2 - r, x1, y1 + r, x1, y1,
+        ]
+
+    def _redraw(self):
+        try:
+            w = self.winfo_width()
+            h = self.winfo_height()
+            if w <= 1 or h <= 1:
+                w, h = int(self["width"]), int(self["height"])
+            self.delete("all")
+            r = max(0, min(self.RADIUS, h // 2 - 1, w // 2 - 1))
+            fill = self._fill if self._fill is not None else self._parent_bg
+            if self._pressed:
+                fill = self._press_fill
+            elif getattr(self, '_hovering', False):
+                fill = self._hover_fill
+            outline = BORDER if self._outlined else fill
+            pts = self._rounded_points(1, 1, w - 1, h - 1, r)
+            self._shape = self.create_polygon(
+                pts, smooth=True, splinesteps=8,
+                fill=fill, outline=outline, width=1)
+            self._text_id = self.create_text(
+                w / 2, h / 2, text=self._text, font=self._font,
+                fill=self._text_color, anchor="center")
+        except Exception as _e:
+            _log_error("绘制按钮失败", _e)
+
+    # ---------- 事件 ----------
+
+    def _on_press(self, event):
+        self._pressed = True
+        self._redraw()
+
+    def _on_release(self, event):
+        was_pressed = self._pressed
+        self._pressed = False
+        self._redraw()
+        if was_pressed and self._cmd:
             self._cmd()
 
     def _on_enter(self, event):
-        self.configure(bg=self._hover_bg, highlightbackground=self._hover_bg)
-        self._label.configure(bg=self._hover_bg)
+        self._hovering = True
+        self._redraw()
 
     def _on_leave(self, event):
-        self.configure(bg=self._bg, highlightbackground=self._bg)
-        self._label.configure(bg=self._bg)
+        self._hovering = False
+        self._pressed = False
+        self._redraw()
+
+    # ---------- 公开 API（保持兼容） ----------
 
     def set_text(self, text):
         self._text = text
-        self._label.configure(text=text)
+        self._text_width_cache.pop((str(self._font), text), None)
+        if self._text_id is not None:
+            try:
+                self.itemconfigure(self._text_id, text=text)
+            except Exception:
+                self._redraw()
 
     def config_bg(self, color):
-        self._bg = color
-        self._hover_bg = self._default_hover(color)
-        self.configure(bg=color, highlightbackground=color)
-        self._label.configure(bg=color)
+        # 换底色意味着调用方想切换观感（例如忙碌态→TEXT_LIGHT），
+        # 所以清掉显式 variant，让它按新底色重新推断
+        self._variant = None
+        self._apply_color(color)
+        self._redraw()
 
     def config(self, **kwargs):
-        """支持 config(command=...) 等标准接口"""
         if 'command' in kwargs:
             self._cmd = kwargs.pop('command')
+        if 'text' in kwargs:
+            self.set_text(kwargs.pop('text'))
+        if 'state' in kwargs:
+            # 旧实现通过 config_bg(TEXT_LIGHT) 表达忙碌态，这里吞掉 state 保持兼容
+            kwargs.pop('state')
+        if 'bg' in kwargs:
+            self._parent_bg = kwargs.pop('bg')
+            super().config(bg=self._parent_bg)
         if kwargs:
             super().config(**kwargs)
+
+    def configure(self, **kwargs):
+        self.config(**kwargs)
+
+
+# ============================================================
+# 滚动区与全局滚轮分发
+# ============================================================
+
+SCROLL_PAGE_STEP = 60   # 一个标准滚轮刻度（delta=120）滚动的像素数
+
+# 这些控件自带原生滚动（Tk 的 class binding 已处理），不要重复滚动
+_NATIVE_SCROLL_CLASSES = ("Text", "Listbox", "Treeview")
+
+
+def _wheel_pixels(event):
+    """把 Windows 的 wheel delta 换算成要滚动的像素数（正数向下）。
+
+    旧实现用 event.delta // 120，向下取整对负数是"进一"、对正数是"抹零"，
+    触摸板/精密滚轮的 ±40、±80 小步长就表现为"往下能滚、往上不动"。
+    这里按比例换算，并保证每次至少动一点。
+    """
+    delta = getattr(event, "delta", 0)
+    if not delta:
+        return 0
+    pixels = int(-delta / 120 * SCROLL_PAGE_STEP)
+    if pixels == 0:
+        pixels = -12 if delta > 0 else 12
+    return pixels
+
+
+def _is_native_scroll_widget(widget):
+    try:
+        return widget.winfo_class() in _NATIVE_SCROLL_CLASSES
+    except Exception:
+        return False
+
+
+def _native_scroll_has_room(widget, pixels):
+    """原生控件朝该方向还能滚动吗？到边界了就交给外层页面"""
+    try:
+        first, last = widget.yview()
+    except Exception:
+        return False
+    if first == last:      # 内容不足一屏，本身不可滚
+        return False
+    if pixels < 0:
+        return first > 0.0
+    return last < 1.0
+
+
+def _find_scroll_canvas(widget):
+    """沿 master 链向上找最近的可滚动容器"""
+    hops = 0
+    while widget is not None and hops < 40:
+        canvas = getattr(widget, "_scroll_canvas", None)
+        if canvas is not None:
+            return canvas
+        widget = getattr(widget, "master", None)
+        hops += 1
+    return None
+
+
+def _global_mousewheel(event):
+    """全程序唯一的滚轮处理器（只绑定一次，不会随列表重建累积）。
+
+    事件先经过控件自身的 class binding，再走到 "all" 标签，所以这里：
+    - 文本/列表控件还有滚动余量时直接返回，保持原生手感；
+    - 其余情况沿父链找到页面滚动容器滚动；
+    - 都没有就什么都不做，避免"滚轮乱跳"。
+    """
+    widget = getattr(event, "widget", None)
+    if widget is None:
+        return
+    pixels = _wheel_pixels(event)
+    if not pixels:
+        return
+    if _is_native_scroll_widget(widget) and _native_scroll_has_room(widget, pixels):
+        return
+    canvas = _find_scroll_canvas(widget)
+    if canvas is None:
+        return
+    try:
+        canvas.yview_scroll(pixels, "units")
+    except Exception:
+        pass
+
+
+def make_scroll_page(parent, bg=BG):
+    """创建单层滚动区，返回 (canvas, inner)。
+
+    主界面每个页面只有一个滚动容器，不做 Canvas 套 Canvas（AGENTS.md 约束）。
+    滚轮不在各页面单独绑定，统一由 _global_mousewheel 分发。
+    """
+    holder = tk.Frame(parent, bg=bg)
+    holder.pack(fill="both", expand=True)
+    canvas = tk.Canvas(holder, bg=bg, highlightthickness=0, bd=0,
+                       yscrollincrement=1)
+    sb = ttk.Scrollbar(holder, orient="vertical", command=canvas.yview)
+    inner = tk.Frame(canvas, bg=bg)
+    window_id = canvas.create_window((0, 0), window=inner, anchor="nw")
+    state = {"sb_visible": True}
+
+    def _sync_scrollregion(_event=None):
+        try:
+            box = canvas.bbox("all")
+            canvas.configure(scrollregion=box)
+            # 内容没超过一屏就把滚动条收起来（Windows 11 的自动隐藏观感）
+            need = bool(box) and (box[3] - box[1]) > canvas.winfo_height() + 1
+            if need and not state["sb_visible"]:
+                sb.pack(side="right", fill="y")
+                state["sb_visible"] = True
+            elif not need and state["sb_visible"]:
+                sb.pack_forget()
+                state["sb_visible"] = False
+        except Exception:
+            pass
+
+    def _sync_width(event):
+        try:
+            canvas.itemconfigure(window_id, width=event.width)
+        except Exception:
+            pass
+
+    inner.bind("<Configure>", _sync_scrollregion)
+    canvas.bind("<Configure>", _sync_width)
+    canvas.configure(yscrollcommand=sb.set)
+    canvas.pack(side="left", fill="both", expand=True)
+    sb.pack(side="right", fill="y")
+
+    # 滚轮分发靠这个标记沿父链定位
+    canvas._scroll_canvas = canvas
+    inner._scroll_canvas = canvas
+    canvas.after_idle(_sync_scrollregion)
+    return canvas, inner
 
 
 # ============================================================
@@ -1310,9 +1626,32 @@ class EmulatorShutdownApp:
         self._destroyed = False
         self._config_loaded = False
         self._config_save_lock = threading.Lock()
+        self._rescan_timer_id = None      # 合并后的实例列表重建定时器
+        self._snapshot_busy = False       # 快照读写互斥（在后台线程执行）
+        self._inst_signature = None       # 实例列表内容签名，未变则不重建
+        self._toast_win = None            # 复用的通知窗口（只允许存在一个）
+        self._toast_title = None
+        self._toast_msg = None
+        self._toast_timer = None
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        # 未捕获的回调异常不能被静默吞掉（.pyw 运行没有控制台可看）
+        self.root.report_callback_exception = self._report_callback_exception
         self._build_ui_v2()
         self.root.after_idle(self._lazy_init)
+
+    def _report_callback_exception(self, exc_type, exc_value, exc_tb):
+        """Tk 回调里未捕获的异常：写日志并提示，避免界面像卡死一样毫无反应"""
+        try:
+            detail = "".join(_traceback.format_exception(exc_type, exc_value, exc_tb))
+            _log_append(f"\n[Tk 回调异常]\n{detail}\n---\n")
+            _flush_log()
+        except Exception:
+            pass
+        try:
+            self._toast("程序内部错误",
+                        f"{exc_type.__name__}: {exc_value}", 6000)
+        except Exception:
+            pass
 
     def _lazy_init(self):
         """UI 显示后的延迟初始化"""
@@ -1395,89 +1734,121 @@ class EmulatorShutdownApp:
             self.root.after(2000, self._schedule_expired_check)
 
     def _build_ui_v2(self):
-        """重构后的工作台：页面分流，主窗口不再包含嵌套滚动区。"""
+        """Windows 11 浅色 — 顶部分段标签、卡片式面板、按键按功能分组。"""
         root = self.root
+        root.configure(bg=BG)
+
+        # ---- ttk 样式 ----
         style = ttk.Style(root)
         try:
             style.theme_use("clam")
         except tk.TclError:
             pass
-        style.configure("Dark.TEntry", fieldbackground=BG_LIGHT, foreground=TEXT,
+        style.configure("Dark.TEntry", fieldbackground=INPUT_BG, foreground=TEXT,
                         insertcolor=TEXT, bordercolor=BORDER, lightcolor=BORDER,
                         darkcolor=BORDER)
-        style.configure("Dark.TCombobox", fieldbackground=BG_LIGHT, foreground=TEXT,
-                        background=CARD, selectbackground=PRIMARY, selectforeground="white",
-                        bordercolor=BORDER, arrowsize=14)
-        style.configure("Dark.TSpinbox", fieldbackground=BG_LIGHT, foreground=TEXT,
-                        background=CARD, bordercolor=BORDER, arrowsize=12)
-        style.configure("Workspace.TNotebook", background=BG, borderwidth=0)
-        style.configure("Workspace.TNotebook.Tab", background=BG, foreground=TEXT_SUB,
-                        padding=(18, 10), font=("Microsoft YaHei", 10, "bold"))
-        style.map("Workspace.TNotebook.Tab", background=[("selected", CARD)],
-                  foreground=[("selected", PRIMARY)])
+        style.configure("Dark.TCombobox", fieldbackground=INPUT_BG, foreground=TEXT,
+                        background=CARD, selectbackground=PRIMARY, selectforeground=WHITE,
+                        bordercolor=BORDER, arrowcolor=TEXT_SUB, arrowsize=14)
+        style.configure("Dark.TSpinbox", fieldbackground=INPUT_BG, foreground=TEXT,
+                        background=CARD, bordercolor=BORDER, arrowcolor=TEXT_SUB,
+                        arrowsize=12)
+        style.configure("TScrollbar", background=SURFACE_ALT, troughcolor=BG,
+                        bordercolor=BG, arrowcolor=TEXT_SUB, relief="flat")
 
-        self.f_title = Font(family="Microsoft YaHei", size=16, weight="bold")
-        self.f_sec = Font(family="Microsoft YaHei", size=11, weight="bold")
-        self.f_body = Font(family="Microsoft YaHei", size=10)
-        self.f_small = Font(family="Microsoft YaHei", size=8)
+        # ---- 字体 ----
+        self.f_title     = Font(family="Microsoft YaHei", size=14, weight="bold")
+        self.f_sec       = Font(family="Microsoft YaHei", size=11, weight="bold")
+        self.f_body      = Font(family="Microsoft YaHei", size=10)
+        self.f_body_bold = Font(family="Microsoft YaHei", size=10, weight="bold")
+        self.f_small     = Font(family="Microsoft YaHei", size=9)
 
-        header = tk.Frame(root, bg=CARD, height=64, highlightthickness=1,
-                          highlightbackground=BORDER)
-        header.pack(fill="x")
-        header.pack_propagate(False)
-        h_row = tk.Frame(header, bg=CARD)
-        h_row.pack(fill="both", expand=True, padx=24)
-        tk.Label(h_row, text="模拟器工作台", font=self.f_title, bg=CARD, fg=TEXT).pack(side="left")
-        status_dot = tk.Frame(h_row, bg=GREEN, width=8, height=8)
-        status_dot.pack(side="left", padx=(12, 5)); status_dot.pack_propagate(False)
-        self._status_dot = status_dot
-        tk.Label(h_row, text="服务运行中", font=self.f_small, bg=CARD, fg=TEXT_SUB).pack(side="left")
-        tk.Label(h_row, text="v4.3 · 新版工作台", font=self.f_small, bg=CARD, fg=TEXT_LIGHT).pack(side="right")
-        tk.Frame(header, bg=PRIMARY, height=3).pack(side="bottom", fill="x")
+        # ================================================================
+        # 顶栏 — 标题 + 运行状态 + 最小化
+        # ================================================================
+        top_bar = tk.Frame(root, bg=CARD_TOP)
+        top_bar.pack(fill="x")
+        tk.Label(top_bar, text="模拟器管理工具", font=self.f_title,
+                 bg=CARD_TOP, fg=TEXT).pack(side="left", padx=(18, 0), pady=11)
+        tk.Label(top_bar, text="v4.3", font=self.f_small,
+                 bg=CARD_TOP, fg=TEXT_LIGHT).pack(side="left", padx=(8, 0), pady=11)
+        RoundedButton(top_bar, text="最小化", command=self._minimize_to_tray,
+                      bg=SLATE, font=self.f_small, padx=10, pady=2
+                      ).pack(side="right", padx=(0, 14), pady=9)
+        tk.Label(top_bar, text="运行中", font=self.f_small,
+                 bg=CARD_TOP, fg=GREEN).pack(side="right", padx=(0, 6), pady=11)
+        self._status_dot = tk.Frame(top_bar, bg=GREEN, width=8, height=8)
+        self._status_dot.pack(side="right", pady=11)
+        self._status_dot.pack_propagate(False)
 
-        shell = tk.Frame(root, bg=BG, padx=20, pady=14)
-        shell.pack(fill="both", expand=True)
-        self._workspace = ttk.Notebook(shell, style="Workspace.TNotebook")
-        self._workspace.pack(fill="both", expand=True)
-        instance_page = tk.Frame(self._workspace, bg=BG, padx=16, pady=14)
-        tasks_page = tk.Frame(self._workspace, bg=BG, padx=16, pady=14)
-        env_page = tk.Frame(self._workspace, bg=BG, padx=16, pady=14)
-        log_page = tk.Frame(self._workspace, bg=BG, padx=16, pady=14)
-        self._workspace.add(instance_page, text="实例管理")
-        self._workspace.add(tasks_page, text="自动化任务")
-        self._workspace.add(env_page, text="环境诊断")
-        self._workspace.add(log_page, text="运行日志")
-        RoundedButton(h_row, text="日志", command=lambda: self._workspace.select(log_page),
-                      bg=BG_LIGHT, fg=TEXT_SUB, font=self.f_small, padx=10).pack(side="right", padx=(0, 12))
+        tk.Frame(root, bg=BORDER, height=1).pack(fill="x")
 
-        def card(parent, title, subtitle="", accent=PRIMARY):
-            outer = tk.Frame(parent, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
-            outer.pack(fill="x", pady=(0, 12))
-            stripe = tk.Frame(outer, bg=accent, width=4)
-            stripe.pack(side="left", fill="y")
-            inner = tk.Frame(outer, bg=CARD, padx=16, pady=13)
-            inner.pack(fill="both", expand=True)
-            head = tk.Frame(inner, bg=CARD)
-            head.pack(fill="x", pady=(0, 9))
-            tk.Label(head, text=title, font=self.f_sec, bg=CARD, fg=TEXT).pack(side="left")
-            if subtitle:
-                tk.Label(head, text=subtitle, font=self.f_small, bg=CARD, fg=TEXT_LIGHT).pack(side="left", padx=(10, 0))
-            return inner, head
+        # ================================================================
+        # 分段标签 — 顶部一行切换页面（替代旧底部 62px 大字导航条）
+        # ================================================================
+        tabs_bar = tk.Frame(root, bg=BG)
+        tabs_bar.pack(fill="x", padx=14, pady=(10, 4))
+        seg = tk.Frame(tabs_bar, bg=SEGMENT_BG)
+        seg.pack(side="left")
 
-        # 实例管理：路径、操作和实例列表置于同一页，取消主页面滚动。
-        paths, _ = card(instance_page, "模拟器实例", "扫描、选择并批量控制实例", ACCENT)
+        # 内容区：各页面通过 pack/pack_forget 切换
+        content = tk.Frame(root, bg=BG)
+        content.pack(fill="both", expand=True)
+
+        pages = {}
+        page_names = ["实例", "任务", "诊断", "日志"]
+        for name in page_names:
+            pages[name] = tk.Frame(content, bg=BG)
+
+        # 实例/任务/诊断三页统一套一层滚动区；日志页让文本框自己滚，
+        # 页面不再套滚动区，避免出现嵌套滚轮区域。
+        scroll_inner = {}
+        for name in ("实例", "任务", "诊断"):
+            _cv, _inner = make_scroll_page(pages[name], bg=BG)
+            scroll_inner[name] = _inner
+
+        # ---- 无边框色条改为 1px 描边卡片 ----
+        def panel(parent, title="", accent=PRIMARY):
+            outer = tk.Frame(parent, bg=BORDER)
+            outer.pack(fill="x", padx=14, pady=(10, 4))
+            inner = tk.Frame(outer, bg=CARD, padx=16, pady=12)
+            inner.pack(fill="both", expand=True, padx=1, pady=1)
+            if title:
+                head = tk.Frame(inner, bg=CARD)
+                head.pack(fill="x", pady=(0, 10))
+                tk.Frame(head, bg=accent, width=3, height=14).pack(side="left", padx=(0, 8))
+                tk.Label(head, text=title, font=self.f_sec,
+                         bg=CARD, fg=TEXT).pack(side="left")
+            return inner
+
+        def group_label(parent, text):
+            """功能分组的小标题"""
+            tk.Label(parent, text=text, font=self.f_small, bg=CARD,
+                     fg=TEXT_LIGHT, width=6, anchor="w").pack(side="left")
+
+        # ================================================================
+        # 实例页
+        # ================================================================
+        p = scroll_inner["实例"]
+
+        # 路径面板
+        paths = panel(p, "模拟器路径", ACCENT)
         for title, attr, selector, color in [
-            ("雷电", "ld", self._manual_select_ld_path, PRIMARY),
-            ("MuMu", "mumu", self._manual_select_mumu_path, ORANGE_DARK),
+            ("雷电模拟器", "ld", self._manual_select_ld_path, PRIMARY),
+            ("MuMu 模拟器", "mumu", self._manual_select_mumu_path, ACCENT),
         ]:
             row = tk.Frame(paths, bg=CARD); row.pack(fill="x", pady=3)
-            tk.Label(row, text=title, font=self.f_body, bg=CARD, fg=TEXT_SUB, width=5, anchor="w").pack(side="left")
+            tk.Label(row, text=title, font=self.f_small, bg=CARD,
+                     fg=TEXT_SUB, width=12, anchor="w").pack(side="left")
             var = tk.StringVar(value="")
-            entry = tk.Entry(row, textvariable=var, font=("Consolas", 9), bg=BG_LIGHT, fg=TEXT,
-                             relief="flat", bd=0, highlightthickness=1, highlightbackground=BORDER)
+            entry = tk.Entry(row, textvariable=var, font=("Consolas", 9),
+                             bg=INPUT_BG, fg=TEXT, relief="flat", bd=0,
+                             highlightthickness=1, highlightbackground=BORDER,
+                             highlightcolor=PRIMARY, insertbackground=TEXT)
             entry.pack(side="left", fill="x", expand=True, ipady=5)
-            RoundedButton(row, text="浏览", command=selector, bg=color, fg="white", font=self.f_small,
-                          padx=8, pady=2).pack(side="left", padx=(6, 0))
+            RoundedButton(row, text="浏览", command=selector, bg=color,
+                          font=self.f_small, padx=8, pady=2
+                          ).pack(side="left", padx=(6, 0))
             if attr == "ld":
                 self.ld_path_var, self.ld_path_entry, self._ld_placeholder = var, entry, False
                 entry.bind("<Return>", lambda e: self._on_ld_path_enter())
@@ -1487,528 +1858,249 @@ class EmulatorShutdownApp:
                 entry.bind("<Return>", lambda e: self._on_mumu_path_enter())
                 entry.bind("<FocusOut>", lambda e: self._on_mumu_path_enter())
 
-        tools = tk.Frame(paths, bg=CARD); tools.pack(fill="x", pady=(11, 8))
-        RoundedButton(tools, text="扫描实例", command=self._refresh_instances, bg=PRIMARY, fg="white", font=self.f_body, padx=11).pack(side="left", padx=(0, 5))
-        RoundedButton(tools, text="编辑设置", command=self._edit_instance_settings, bg=TEXT_SUB, fg="white", font=self.f_body, padx=11).pack(side="left", padx=(0, 5))
-        RoundedButton(tools, text="保存快照", command=self._save_snapshot, bg=GREEN, fg="white", font=self.f_body, padx=11).pack(side="left", padx=(0, 5))
-        RoundedButton(tools, text="恢复快照", command=self._restore_snapshot, bg=ORANGE_LIGHT, fg="white", font=self.f_body, padx=11).pack(side="left", padx=(0, 5))
-        RoundedButton(tools, text="关闭全部", command=self._on_kill_now, bg=RED, fg="white", font=self.f_body, padx=11).pack(side="left")
+        # ---- 操作面板：按功能分成 查看 / 配置 / 危险 三组 ----
+        ops = panel(p, "实例操作", PRIMARY)
+
+        # 查看（只读，随时可点）
+        row_view = tk.Frame(ops, bg=CARD); row_view.pack(fill="x", pady=(0, 6))
+        group_label(row_view, "查看")
+        RoundedButton(row_view, text="扫描", command=self._refresh_instances,
+                      bg=PRIMARY, font=self.f_body, padx=12
+                      ).pack(side="left", padx=(0, 6))
         self._kill_status_var = tk.StringVar(value="")
-        tk.Label(tools, textvariable=self._kill_status_var, font=self.f_small, bg=CARD, fg=TEXT_SUB).pack(side="left", padx=10)
-        batch = tk.Frame(paths, bg=CARD); batch.pack(fill="x")
-        tk.Label(batch, text="启动选中实例，间隔", font=self.f_small, bg=CARD, fg=TEXT_SUB).pack(side="left")
+        tk.Label(row_view, textvariable=self._kill_status_var, font=self.f_small,
+                 bg=CARD, fg=TEXT_SUB).pack(side="left", padx=8)
+
+        # 配置（改设置、动文件）
+        row_cfg = tk.Frame(ops, bg=CARD); row_cfg.pack(fill="x", pady=(0, 6))
+        group_label(row_cfg, "配置")
+        RoundedButton(row_cfg, text="编辑设置", command=self._edit_instance_settings,
+                      bg=SLATE, font=self.f_body, padx=12
+                      ).pack(side="left", padx=(0, 6))
+        RoundedButton(row_cfg, text="保存快照", command=self._save_snapshot,
+                      bg=SLATE, font=self.f_body, padx=12
+                      ).pack(side="left", padx=(0, 6))
+        RoundedButton(row_cfg, text="恢复快照", command=self._restore_snapshot,
+                      bg=SLATE, font=self.f_body, padx=12
+                      ).pack(side="left", padx=(0, 6))
+
+        # 危险（单独一行，红字描边，点击二次确认）
+        row_danger = tk.Frame(ops, bg=CARD); row_danger.pack(fill="x", pady=(2, 0))
+        group_label(row_danger, "危险")
+        RoundedButton(row_danger, text="关闭全部实例", command=self._on_kill_now,
+                      bg=RED, font=self.f_body, padx=12
+                      ).pack(side="left", padx=(0, 6))
+
+        # ---- 启动设置：间隔、批量启动、开机行为 ----
+        launch_panel = panel(p, "启动设置", GREEN)
+        batch = tk.Frame(launch_panel, bg=CARD); batch.pack(fill="x", pady=(0, 6))
+        tk.Label(batch, text="启动间隔", font=self.f_small, bg=CARD,
+                 fg=TEXT_SUB).pack(side="left")
         self.launch_interval_var = tk.StringVar(value="5")
-        ttk.Spinbox(batch, from_=1, to=60, width=3, textvariable=self.launch_interval_var,
-                    font=("Consolas", 9), style="Dark.TSpinbox").pack(side="left", padx=4)
+        ttk.Spinbox(batch, from_=1, to=60, width=3,
+                    textvariable=self.launch_interval_var,
+                    font=("Consolas", 9), style="Dark.TSpinbox").pack(side="left", padx=6)
+        # 间隔值镜像到普通变量：工作线程不能读 Tk 变量
+        self._launch_interval_cache = 5
+        self.launch_interval_var.trace_add("write", self._on_launch_interval_changed)
         tk.Label(batch, text="秒", font=self.f_small, bg=CARD, fg=TEXT_SUB).pack(side="left")
+        self.launch_btn = RoundedButton(batch, text="启动选中", command=self._on_staggered_launch,
+                                        bg=GREEN, font=self.f_body, padx=12)
+        self.launch_btn.pack(side="left", padx=(14, 0))
         self.launch_status_var = tk.StringVar(value="")
-        self.launch_btn = RoundedButton(batch, text="启动选中", command=self._on_staggered_launch, bg=GREEN, fg="white", font=self.f_body, padx=11)
-        self.launch_btn.pack(side="left", padx=10)
-        tk.Label(batch, textvariable=self.launch_status_var, font=self.f_small, bg=CARD, fg=TEXT_SUB).pack(side="left")
-        tk.Frame(paths, bg=BORDER, height=1).pack(fill="x", pady=(12, 5))
-        ih = tk.Frame(paths, bg=CARD); ih.pack(fill="x")
-        for text, width in [("自启", 5), ("实例", 22), ("配置", 25), ("状态", 10), ("操作", 12)]:
-            tk.Label(ih, text=text, width=width, anchor="w", font=("Microsoft YaHei", 8, "bold"), bg=CARD, fg=TEXT_SUB).pack(side="left")
-        self.inst_rows_frame = tk.Frame(paths, bg=CARD)
-        self.inst_rows_frame.pack(fill="both", expand=True)
+        tk.Label(batch, textvariable=self.launch_status_var, font=self.f_small,
+                 bg=CARD, fg=TEXT_SUB).pack(side="left", padx=8)
 
-        # 自动化：两个清晰栏目，任务直接展开，不再在卡片内创建滚动 Canvas。
-        shutdown, _ = card(tasks_page, "定时关闭", "任务到点后优雅关闭模拟器", RED)
-        self.shutdown_tasks_frame = tk.Frame(shutdown, bg=CARD)
-        self.shutdown_tasks_frame.pack(fill="x")
-        s_actions = tk.Frame(shutdown, bg=CARD); s_actions.pack(fill="x", pady=(10, 0))
-        RoundedButton(s_actions, text="新建关闭任务", command=lambda: self._add_task("shutdown"), bg=RED, fg="white", font=self.f_body, padx=10).pack(side="left", padx=(0, 5))
-        RoundedButton(s_actions, text="全部启动", command=lambda: self._start_all("shutdown"), bg=PRIMARY, fg="white", font=self.f_small, padx=9).pack(side="left", padx=(0, 5))
-        RoundedButton(s_actions, text="全部停止", command=lambda: self._stop_all("shutdown"), bg=TEXT_SUB, fg="white", font=self.f_small, padx=9).pack(side="left")
-        self.shutdown_var = tk.BooleanVar(value=True); self.restart_var = tk.BooleanVar(value=False)
-        tk.Checkbutton(s_actions, text="关闭后关机", variable=self.shutdown_var, command=self._save_tasks_config, font=self.f_small, bg=CARD, fg=RED, selectcolor=CARD, activebackground=CARD).pack(side="right", padx=8)
-        tk.Checkbutton(s_actions, text="改为重启", variable=self.restart_var, command=self._save_tasks_config, font=self.f_small, bg=CARD, fg=TEXT_SUB, selectcolor=CARD, activebackground=CARD).pack(side="right")
-        launch, _ = card(tasks_page, "定时启动", "按计划启动已选实例", GREEN)
-        self.launch_tasks_frame = tk.Frame(launch, bg=CARD)
-        self.launch_tasks_frame.pack(fill="x")
-        l_actions = tk.Frame(launch, bg=CARD); l_actions.pack(fill="x", pady=(10, 0))
-        RoundedButton(l_actions, text="新建启动任务", command=self._add_launch_task, bg=GREEN, fg="white", font=self.f_body, padx=10).pack(side="left", padx=(0, 5))
-        RoundedButton(l_actions, text="全部启动", command=self._start_all_launch, bg=PRIMARY, fg="white", font=self.f_small, padx=9).pack(side="left", padx=(0, 5))
-        RoundedButton(l_actions, text="全部停止", command=self._stop_all_launch, bg=TEXT_SUB, fg="white", font=self.f_small, padx=9).pack(side="left")
-        auto = tk.Frame(tasks_page, bg=BG); auto.pack(fill="x", pady=2)
+        # 开关：开机行为（shutdown_var / restart_var 在任务页创建）
+        switches = tk.Frame(launch_panel, bg=CARD)
+        switches.pack(fill="x", pady=(4, 0))
         self.auto_launch_var = tk.BooleanVar(value=False)
-        tk.Checkbutton(auto, text="开机后自动启动已勾选的实例", variable=self.auto_launch_var, command=self._save_tasks_config, font=self.f_small, bg=BG, fg=TEXT_SUB, selectcolor=BG, activebackground=BG).pack(side="left")
+        tk.Checkbutton(switches, text="开机后自动启动已勾选的实例",
+                       variable=self.auto_launch_var, command=self._save_tasks_config,
+                       font=self.f_small, bg=CARD, fg=TEXT_SUB,
+                       selectcolor=CARD, activebackground=CARD,
+                       activeforeground=TEXT).pack(side="left", padx=(0, 18))
+        tk.Checkbutton(switches, text="开机自启本工具",
+                       variable=self.auto_start_var, command=self._on_auto_start_toggle,
+                       font=self.f_small, bg=CARD, fg=TEXT_SUB,
+                       selectcolor=CARD, activebackground=CARD,
+                       activeforeground=TEXT).pack(side="left")
 
-        # 环境诊断独占页面，避免诊断详情与日常操作竞争空间。
-        env, env_head = card(env_page, "运行环境诊断", "检测 Hyper-V、VBS 与 CPU 虚拟化状态", PRIMARY)
-        self.env_score_var = tk.StringVar(value="尚未检测")
-        self.env_score_lbl = tk.Label(env_head, textvariable=self.env_score_var, font=self.f_body, bg=CARD, fg=TEXT_LIGHT)
-        self.env_score_lbl.pack(side="right")
-        self.env_frame = tk.Frame(env, bg=CARD); self.env_frame.pack(fill="x")
-        self._rebuild_env_ui([])
-        env_buttons = tk.Frame(env, bg=CARD); env_buttons.pack(fill="x", pady=(12, 6))
-        self.env_scan_btn = RoundedButton(env_buttons, text="开始检测", command=self._on_env_scan, bg=PRIMARY, fg="white", font=self.f_body, padx=12)
-        self.env_scan_btn.pack(side="left", padx=(0, 6))
-        self.env_fix_btn = RoundedButton(env_buttons, text="一键修复", command=self._on_env_fix, bg=RED, fg="white", font=self.f_body, padx=12)
-        self.env_fix_btn.pack_forget()
-        self.env_status_var = tk.StringVar(value="点击「开始检测」查看兼容性")
-        tk.Label(env_buttons, textvariable=self.env_status_var, font=self.f_small, bg=CARD, fg=TEXT_SUB).pack(side="left", padx=8)
-        self.env_detail_text = tk.Text(env, font=("Consolas", 9), bg=BG_LIGHT, fg=TEXT, height=10, wrap="word", relief="flat", bd=0, highlightthickness=1, highlightbackground=BORDER, padx=10, pady=8)
-        self.env_detail_text.pack(fill="both", expand=True, pady=(6, 0))
-        self.env_detail_text.insert("1.0", "检测结果详情将在此显示..."); self.env_detail_text.config(state="disabled")
-
-        log, log_head = card(log_page, "运行日志", "用于排查扫描、启动、关闭与定时任务", TEXT_SUB)
-        RoundedButton(log_head, text="复制", command=self._copy_log, bg=BG_LIGHT, fg=TEXT_SUB, font=self.f_small, padx=8, pady=2).pack(side="right", padx=(5, 0))
-        RoundedButton(log_head, text="清空显示", command=self._clear_log_display, bg=BG_LIGHT, fg=TEXT_SUB, font=self.f_small, padx=8, pady=2).pack(side="right")
-        self._log_text = tk.Text(log, bg=BG_LIGHT, fg=TEXT_SUB, font=("Consolas", 9), bd=0, wrap="word", state="disabled", relief="flat", padx=10, pady=10)
-        self._log_text.pack(fill="both", expand=True)
-
-        footer = tk.Frame(root, bg=BG, height=26); footer.pack(fill="x"); footer.pack_propagate(False)
-        tk.Checkbutton(footer, text="开机自启", variable=self.auto_start_var, command=self._on_auto_start_toggle, font=self.f_small, bg=BG, fg=TEXT_SUB, selectcolor=BG, activebackground=BG).pack(side="left", padx=22)
-        RoundedButton(footer, text="最小化", command=self._minimize_to_tray, bg=TEXT_LIGHT, fg="white", font=self.f_small, padx=9, pady=1).pack(side="right", padx=22)
-
-    def _build_ui(self):
-        root = self.root
-
-        # 统一控件为浅色工作台样式，避免平台默认控件破坏层级。
-        style = ttk.Style(root)
-        try:
-            style.theme_use("clam")
-        except tk.TclError:
-            pass
-        style.configure("Dark.TEntry", fieldbackground=BG_LIGHT, foreground=TEXT,
-                        insertcolor=TEXT, bordercolor=BORDER, lightcolor=BORDER,
-                        darkcolor=BORDER)
-        style.configure("Dark.TCombobox", fieldbackground=BG_LIGHT, foreground=TEXT,
-                        background=CARD, selectbackground=PRIMARY, selectforeground="white",
-                        bordercolor=BORDER, arrowsize=14)
-        style.configure("Dark.TSpinbox", fieldbackground=BG_LIGHT, foreground=TEXT,
-                        background=CARD, bordercolor=BORDER, arrowsize=12)
-        style.configure("Vertical.TScrollbar", background="#CBD5E1", troughcolor=BG,
-                        bordercolor=BG, arrowcolor=TEXT_SUB)
-
-        self.f_title  = Font(family="Microsoft YaHei", size=15, weight="bold")
-        self.f_sec    = Font(family="Microsoft YaHei", size=10, weight="bold")
-        self.f_body   = Font(family="Microsoft YaHei", size=10)
-        self.f_small  = Font(family="Microsoft YaHei", size=8)
-
-        # ===== 顶栏：标题、健康状态和全局动作 =====
-        header = tk.Frame(root, bg=CARD, height=58, highlightthickness=1,
-                          highlightbackground=BORDER)
-        header.pack(fill="x")
-        header.pack_propagate(False)
-        h_row = tk.Frame(header, bg=CARD)
-        h_row.pack(expand=True, fill="x", padx=20)
-        tk.Label(h_row, text="模拟器工作台", font=self.f_title,
-                 bg=CARD, fg=TEXT).pack(side="left")
-        status_dot = tk.Frame(h_row, bg=GREEN, width=8, height=8,
-                              highlightthickness=0, bd=0)
-        status_dot.pack(side="left", padx=(10, 5))
-        status_dot.pack_propagate(False)
-        self._status_dot = status_dot
-        tk.Label(h_row, text="服务运行中", font=self.f_small,
-                 bg=CARD, fg=TEXT_SUB).pack(side="left")
-        tk.Label(h_row, text="v4.3", font=self.f_small,
-                 bg=CARD, fg=TEXT_LIGHT).pack(side="right")
-        self._log_toggle_btn = RoundedButton(
-            h_row, text="日志", command=lambda: self._toggle_log_panel(paned),
-            bg=BG_LIGHT, fg=TEXT_SUB, font=self.f_small, padx=10
-        ) if False else None
-        tk.Frame(header, bg=PRIMARY, height=3).pack(side="bottom", fill="x")
-
-        # ===== 主内容区：单一滚动容器，所有工作流在同一条滚动轴上 =====
-        paned = tk.PanedWindow(root, bg=BG, orient="horizontal", sashwidth=0,
-                               sashrelief="flat", showhandle=False)
-        paned.pack(fill="both", expand=True)
-
-        left_frame = tk.Frame(paned, bg=BG)
-        main_canvas = tk.Canvas(left_frame, bg=BG, highlightthickness=0,
-                                bd=0, yscrollincrement=22)
-        main_scrollbar = ttk.Scrollbar(left_frame, orient="vertical",
-                                       style="Vertical.TScrollbar",
-                                       command=main_canvas.yview)
-        main_frame = tk.Frame(main_canvas, bg=BG, padx=20, pady=16)
-        def _set_scrollregion(e, c=main_canvas):
-            try:
-                b = c.bbox("all")
-                if b:
-                    c.configure(scrollregion=b)
-            except Exception:
-                pass
-        main_frame.bind("<Configure>", _set_scrollregion)
-        main_canvas.create_window((0, 0), window=main_frame, anchor="nw", tags="main_inner")
-        main_canvas.configure(yscrollcommand=main_scrollbar.set)
-        main_scrollbar.pack(side="right", fill="y")
-        main_canvas.pack(side="left", fill="both", expand=True)
-        paned.add(left_frame, stretch="always")
-
-        # ---- 右侧：收起式日志辅助区，默认不占用主操作空间 ----
-        right_frame = tk.Frame(paned, bg=CARD, width=300, highlightthickness=1,
-                               highlightbackground=BORDER)
-        right_frame.pack_propagate(False)
-        log_header = tk.Frame(right_frame, bg=CARD)
-        log_header.pack(fill="x", padx=10, pady=(10, 6))
-        tk.Label(log_header, text="运行日志", font=("Microsoft YaHei", 9, "bold"),
-                 bg=CARD, fg=TEXT).pack(side="left")
-        RoundedButton(log_header, text="复制", command=self._copy_log,
-                      bg=BG_LIGHT, fg=TEXT_SUB, font=self.f_small, padx=6, pady=1).pack(side="right", padx=(4, 0))
-        RoundedButton(log_header, text="清空", command=self._clear_log_display,
-                      bg=BG_LIGHT, fg=TEXT_SUB, font=self.f_small, padx=6, pady=1).pack(side="right")
-        log_frame = tk.Frame(right_frame, bg=CARD)
-        log_frame.pack(fill="both", expand=True, padx=10, pady=(0, 10))
-        self._log_text = tk.Text(log_frame, bg=BG_LIGHT, fg=TEXT_SUB,
-                                 font=("Consolas", 8), bd=0, wrap="word",
-                                 state="disabled", relief="flat", padx=8, pady=8)
-        log_sb = ttk.Scrollbar(log_frame, orient="vertical", style="Vertical.TScrollbar",
-                               command=self._log_text.yview)
-        self._log_text.configure(yscrollcommand=log_sb.set)
-        log_sb.pack(side="right", fill="y")
-        self._log_text.pack(fill="both", expand=True)
-        self._log_panel = right_frame
-        self._log_panel_visible = False
-        self._log_toggle_btn = RoundedButton(
-            h_row, text="日志", command=self._toggle_log_panel,
-            bg=BG_LIGHT, fg=TEXT_SUB, font=self.f_small, padx=10
-        )
-        self._log_toggle_btn.pack(side="right", padx=(0, 10))
-
-        # 防抖：拖拽 PanedWindow 时连续 Configure 事件只响应最后一次
-        main_cfg_after_id = [None]
-        def _on_mf_cfg(event):
-            nonlocal main_cfg_after_id
-            # 取消上一次防抖
-            if main_cfg_after_id[0] is not None:
-                try:
-                    root.after_cancel(main_cfg_after_id[0])
-                except Exception:
-                    pass
-                main_cfg_after_id[0] = None
-            # 延迟执行，让连续事件只触发一次 itemconfig
-            def _do_resize():
-                try:
-                    cur = main_canvas.itemcget("main_inner", "width")
-                    if str(cur) != str(event.width):
-                        main_canvas.itemconfig("main_inner", width=event.width)
-                except tk.TclError:
-                    main_canvas.itemconfig("main_inner", width=event.width)
-            main_cfg_after_id[0] = root.after(10, _do_resize)
-        main_canvas.bind("<Configure>", _on_mf_cfg)
-
-        # ---------- 卡片工厂 ----------
-        def make_card(parent, padding=16, accent_color=ACCENT):
-            # 外层容器：暗色卡片 + 左边框装饰
-            card = tk.Frame(parent, bg=CARD, bd=0, highlightthickness=1,
-                           highlightbackground=BORDER, highlightcolor=BORDER)
-            card.pack(fill="x", pady=(0, 12))
-            # 左侧装饰条
-            accent_bar = tk.Frame(card, bg=accent_color, width=3)
-            accent_bar.pack(side="left", fill="y")
-            inner = tk.Frame(card, bg=CARD, padx=padding, pady=padding)
-            inner.pack(fill="both", expand=True)
-            return card, inner
-
-        def section_title(parent, text, color=PRIMARY):
-            lbl = tk.Label(parent, text=text, font=self.f_sec,
-                     bg=CARD, fg=color)
-            lbl.pack(anchor="w", pady=(0, 6))
-            tk.Frame(parent, bg=BORDER, height=1).pack(fill="x", pady=(0, 4))
-
-        # ============================================================
-        # 卡片1：环境检测 — 最优先，诊断入口
-        # ============================================================
-        env_card, env_inner = make_card(main_frame, accent_color=PRIMARY)
-
-        env_header = tk.Frame(env_inner, bg=CARD)
-        env_header.pack(fill="x")
-        tk.Label(env_header, text="环境检测", font=self.f_sec,
-                 bg=CARD, fg=PRIMARY).pack(side="left")
-        self.env_score_var = tk.StringVar(value="")
-        self.env_score_lbl = tk.Label(env_header, textvariable=self.env_score_var,
-                                       font=self.f_body,
-                                       bg=CARD, fg=TEXT_LIGHT)
-        self.env_score_lbl.pack(side="right")
-
-        # 环境状态表格
-        self.env_frame = tk.Frame(env_inner, bg=CARD)
-        self.env_frame.pack(fill="x")
-        self._rebuild_env_ui([])
-
-        # 操作行
-        env_btn_row = tk.Frame(env_inner, bg=CARD)
-        env_btn_row.pack(fill="x", pady=(6, 0))
-        self.env_scan_btn = RoundedButton(env_btn_row, text="一键检测",
-                                           command=self._on_env_scan,
-                                           bg=PRIMARY, fg="white",
-                                           font=self.f_body, padx=12)
-        self.env_scan_btn.pack(side="left", padx=(0, 6))
-        self.env_fix_btn = RoundedButton(env_btn_row, text="一键修复",
-                                          command=self._on_env_fix,
-                                          bg=RED, fg="white",
-                                          font=self.f_body, padx=12)
-        self.env_fix_btn.pack(side="left", padx=(0, 6))
-        self.env_fix_btn.pack_forget()
-        self.env_status_var = tk.StringVar(value="点击「一键检测」开始检查")
-        tk.Label(env_btn_row, textvariable=self.env_status_var,
-                 font=self.f_small, bg=CARD, fg=TEXT_LIGHT).pack(side="left", padx=(8, 0))
-
-        # 详情区
-        tk.Frame(env_inner, bg=BORDER, height=1).pack(fill="x", pady=(6, 0))
-        self.env_detail_text = tk.Text(env_inner, font=("Consolas", 9),
-                                        bg=BG_LIGHT, fg=TEXT, height=3,
-                                        wrap="word", relief="flat", bd=0,
-                                        highlightthickness=0)
-        self.env_detail_text.pack(fill="x", pady=(4, 0))
-        self.env_detail_text.insert("1.0", "检测结果详情将在此显示...")
-        self.env_detail_text.config(state="disabled")
-
-        # ============================================================
-        # 卡片2：实例管理
-        # ============================================================
-        card2, c2 = make_card(main_frame, accent_color=ACCENT)
-
-        tk.Label(c2, text="模拟器管理", font=self.f_sec,
-                 bg=CARD, fg=TEXT).pack(anchor="w", pady=(0, 2))
-
-        # ---- LDPlayer 路径选择行 ----
-        ld_row = tk.Frame(c2, bg=CARD)
-        ld_row.pack(fill="x", pady=(2, 0))
-        tk.Label(ld_row, text="雷电", font=self.f_small, bg=CARD, fg=TEXT_SUB,
-                 width=4, anchor="w").pack(side="left")
-        self.ld_path_var = tk.StringVar(value="")
-        self.ld_path_entry = tk.Entry(ld_row, textvariable=self.ld_path_var,
-                                       font=("Consolas", 9), bg=BG_LIGHT, fg=TEXT_LIGHT,
-                                       relief="flat", bd=2, highlightthickness=0)
-        self.ld_path_entry.pack(side="left", fill="x", expand=True, ipady=2)
-        self.ld_path_entry.insert(0, "输入路径回车，或点浏览")
-        self._ld_placeholder = True
-        def _on_ld_focusin(_):
-            if self._ld_placeholder:
-                self.ld_path_var.set("")
-                self.ld_path_entry.config(fg=TEXT)
-                self._ld_placeholder = False
-        def _on_ld_focusout(_):
-            if not self._ld_placeholder:
-                self._on_ld_path_enter()
-            if not self.ld_path_var.get().strip():
-                self.ld_path_var.set("")
-                self.ld_path_entry.insert(0, "输入路径回车，或点浏览")
-                self.ld_path_entry.config(fg=TEXT_LIGHT)
-                self._ld_placeholder = True
-        self.ld_path_entry.bind("<FocusIn>", _on_ld_focusin)
-        self.ld_path_entry.bind("<Return>", lambda e: self._on_ld_path_enter())
-        self.ld_path_entry.bind("<FocusOut>", _on_ld_focusout)
-        RoundedButton(ld_row, text="...", command=self._manual_select_ld_path,
-                      bg=PRIMARY, fg="white", font=("Consolas", 9), padx=6, pady=0).pack(side="right", padx=(4, 0))
-
-        # ---- MuMu 路径选择行 ----
-        mm_row = tk.Frame(c2, bg=CARD)
-        mm_row.pack(fill="x", pady=(2, 4))
-        tk.Label(mm_row, text="MuMu", font=self.f_small, bg=CARD, fg=ACCENT,
-                 width=4, anchor="w").pack(side="left")
-        self.mumu_path_var = tk.StringVar(value="")
-        self.mumu_path_entry = tk.Entry(mm_row, textvariable=self.mumu_path_var,
-                                         font=("Consolas", 9), bg=BG_LIGHT, fg=TEXT_LIGHT,
-                                         relief="flat", bd=2, highlightthickness=0)
-        self.mumu_path_entry.pack(side="left", fill="x", expand=True, ipady=2)
-        self.mumu_path_entry.insert(0, "输入路径回车，或点浏览")
-        self._mumu_placeholder = True
-        def _on_mumu_focusin(_):
-            if self._mumu_placeholder:
-                self.mumu_path_var.set("")
-                self.mumu_path_entry.config(fg=TEXT)
-                self._mumu_placeholder = False
-        def _on_mumu_focusout(_):
-            if not self._mumu_placeholder:
-                self._on_mumu_path_enter()
-            if not self.mumu_path_var.get().strip():
-                self.mumu_path_var.set("")
-                self.mumu_path_entry.insert(0, "输入路径回车，或点浏览")
-                self.mumu_path_entry.config(fg=TEXT_LIGHT)
-                self._mumu_placeholder = True
-        self.mumu_path_entry.bind("<FocusIn>", _on_mumu_focusin)
-        self.mumu_path_entry.bind("<Return>", lambda e: self._on_mumu_path_enter())
-        self.mumu_path_entry.bind("<FocusOut>", _on_mumu_focusout)
-        RoundedButton(mm_row, text="...", command=self._manual_select_mumu_path,
-                      bg=ORANGE_DARK, fg="white", font=("Consolas", 9), padx=6, pady=0).pack(side="right", padx=(4, 0))
-
-        # 实例列表表头
-        ih = tk.Frame(c2, bg=CARD)
-        ih.pack(fill="x")
-        for txt, w in [("", 3), ("实例", 10), ("设置", 22), ("状态", 8)]:
-            tk.Label(ih, text=txt, font=("Microsoft YaHei", 8, "bold"),
-                     bg=CARD, fg=TEXT_SUB, width=w, anchor="w").pack(side="left")
-        tk.Frame(c2, bg=BORDER, height=1).pack(fill="x", pady=(2, 0))
-
-        self.inst_rows_frame = tk.Frame(c2, bg=CARD)
+        # 实例列表
+        list_panel = panel(p, "实例列表", ACCENT)
+        # 表头列宽必须和 _display_instances 里的行一致，否则列会对不齐：
+        # 勾选(3 字符 + 左内边距) / 实例(18 字符) / 配置(18 字符) / 状态(80px) / 操作(右侧按钮)
+        ih = tk.Frame(list_panel, bg=CARD); ih.pack(fill="x")
+        tk.Label(ih, text="", width=3, font=self.f_small, bg=CARD,
+                 fg=TEXT_LIGHT).pack(side="left", padx=(8, 0))
+        tk.Label(ih, text="实例", width=18, anchor="w", font=self.f_small,
+                 bg=CARD, fg=TEXT_LIGHT).pack(side="left")
+        tk.Label(ih, text="配置", width=18, anchor="w", font=self.f_small,
+                 bg=CARD, fg=TEXT_LIGHT).pack(side="left")
+        status_head = tk.Frame(ih, bg=CARD, width=80, height=18)
+        status_head.pack(side="left")
+        status_head.pack_propagate(False)
+        tk.Label(status_head, text="状态", anchor="w", font=self.f_small,
+                 bg=CARD, fg=TEXT_LIGHT).pack(side="left", padx=(2, 0))
+        tk.Label(ih, text="操作", font=self.f_small, bg=CARD,
+                 fg=TEXT_LIGHT).pack(side="right", padx=(0, 34))
+        tk.Frame(list_panel, bg=BORDER, height=1).pack(fill="x", pady=(6, 2))
+        self.inst_rows_frame = tk.Frame(list_panel, bg=CARD)
         self.inst_rows_frame.pack(fill="x")
 
-        # 操作按钮行 1：管理操作
-        ib = tk.Frame(c2, bg=CARD)
-        ib.pack(fill="x", pady=(6, 0))
-        RoundedButton(ib, text="扫描", command=self._refresh_instances,
-                      bg=PRIMARY, fg="white", font=self.f_small, padx=8).pack(side="left", padx=(0, 4))
-        RoundedButton(ib, text="编辑", command=self._edit_instance_settings,
-                      bg=TEXT_SUB, fg="white", font=self.f_small, padx=8).pack(side="left", padx=(0, 4))
-        RoundedButton(ib, text="保存快照", command=self._save_snapshot,
-                      bg=GREEN, fg="white", font=self.f_small, padx=8).pack(side="left", padx=(0, 4))
-        RoundedButton(ib, text="恢复", command=self._restore_snapshot,
-                      bg=YELLOW, fg="white", font=self.f_small, padx=8).pack(side="left", padx=(0, 8))
-        RoundedButton(ib, text="关闭所有", command=self._on_kill_now,
-                      bg=RED, fg="white", font=self.f_small, padx=8).pack(side="left", padx=(0, 8))
-        tk.Label(ib, textvariable=self._kill_status_var,
-                 font=self.f_small, bg=CARD, fg=TEXT_SUB).pack(side="left", padx=(4, 0))
+        # ================================================================
+        # 任务页
+        # ================================================================
+        p = scroll_inner["任务"]
 
-        # 间隔启动控件
-        tk.Label(ib, text="间隔", font=self.f_small, bg=CARD, fg=TEXT_SUB).pack(side="left")
-        self.launch_interval_var = tk.StringVar(value="5")
-        ttk.Spinbox(ib, from_=1, to=60, width=2,
-                     textvariable=self.launch_interval_var,
-                     font=("Consolas", 9)).pack(side="left", padx=(2, 1))
-        tk.Label(ib, text="秒", font=self.f_small, bg=CARD, fg=TEXT_SUB).pack(side="left")
-        self.launch_btn = RoundedButton(ib, text="启动", command=self._on_staggered_launch,
-                                         bg=GREEN, fg="white", font=self.f_small, padx=8)
-        self.launch_btn.pack(side="right")
-        self.launch_status_var = tk.StringVar(value="")
-        tk.Label(ib, textvariable=self.launch_status_var,
-                 font=self.f_small, bg=CARD, fg=TEXT_SUB).pack(side="right", padx=(0, 6))
-
-        # 操作按钮行 2：快照管理
-        bb = tk.Frame(c2, bg=CARD)
-        bb.pack(fill="x", pady=(4, 0))
-        tk.Label(bb, text="快照", font=self.f_small, bg=CARD, fg=TEXT_SUB).pack(side="left", padx=(0, 6))
-        RoundedButton(bb, text="快照列表", command=self._show_snapshot_list,
-                      bg=ORANGE_LIGHT, fg="white", font=self.f_small, padx=6, pady=2).pack(side="left")
-
-        # ============================================================
-        # 卡片3：定时任务
-        # ============================================================
-        card1, c1 = make_card(main_frame, accent_color=RED)
-
-        section_title(c1, "定时关闭", RED)
-
-        shutdown_scroll_f = tk.Frame(c1, bg=CARD)
-        shutdown_scroll_f.pack(fill="both", expand=True)
-        shutdown_canvas = tk.Canvas(shutdown_scroll_f, bg=CARD, highlightthickness=0, height=100)
-        shutdown_sb = ttk.Scrollbar(shutdown_scroll_f, orient="vertical", command=shutdown_canvas.yview)
-        self.shutdown_tasks_frame = tk.Frame(shutdown_canvas, bg=CARD)
-        def _set_shutdown_sr(e, c=shutdown_canvas):
-            try:
-                b = c.bbox("all")
-                if b:
-                    c.configure(scrollregion=b)
-            except Exception:
-                pass
-        self.shutdown_tasks_frame.bind("<Configure>", _set_shutdown_sr)
-        shutdown_canvas.create_window((0, 0), window=self.shutdown_tasks_frame, anchor="nw", tags="inner")
-        shutdown_canvas.configure(yscrollcommand=shutdown_sb.set)
-        shutdown_canvas.pack(side="left", fill="both", expand=True)
-        shutdown_sb.pack(side="right", fill="y")
-        self._shutdown_canvas = shutdown_canvas
-
-        rbtn = tk.Frame(c1, bg=CARD)
-        rbtn.pack(fill="x", pady=(4, 0))
-        RoundedButton(rbtn, text="新建", command=lambda: self._add_task("shutdown"),
-                      bg=RED, fg="white", font=self.f_body, padx=8, pady=1).pack(side="left", padx=(0, 4))
-        RoundedButton(rbtn, text="全部启动", command=lambda: self._start_all("shutdown"),
-                      bg=PRIMARY, fg="white", font=self.f_small, padx=8).pack(side="left", padx=(0, 4))
-        RoundedButton(rbtn, text="停止", command=lambda: self._stop_all("shutdown"),
-                      bg=TEXT_SUB, fg="white", font=self.f_small, padx=8).pack(side="left")
-
-        # 关闭后操作选项（同时作用于手动关闭和定时关闭）
-        shutdown_opts = tk.Frame(c1, bg=CARD)
-        shutdown_opts.pack(fill="x", pady=(6, 0))
+        # 定时关闭
+        sd_panel = panel(p, "定时关闭", RED)
+        self.shutdown_tasks_frame = tk.Frame(sd_panel, bg=CARD)
+        self.shutdown_tasks_frame.pack(fill="x")
+        s_act = tk.Frame(sd_panel, bg=CARD); s_act.pack(fill="x", pady=(10, 0))
+        RoundedButton(s_act, text="新建任务", command=lambda: self._add_task("shutdown"),
+                      bg=RED, font=self.f_body, padx=12).pack(side="left", padx=(0, 6))
+        RoundedButton(s_act, text="全部启动", command=lambda: self._start_all("shutdown"),
+                      bg=SLATE, font=self.f_small, padx=10).pack(side="left", padx=(0, 6))
+        RoundedButton(s_act, text="全部停止", command=lambda: self._stop_all("shutdown"),
+                      bg=SLATE, font=self.f_small, padx=10).pack(side="left")
+        # 关闭后行为：用户明确要求留在任务页
         self.shutdown_var = tk.BooleanVar(value=True)
-        tk.Checkbutton(shutdown_opts, text="关闭后关机", variable=self.shutdown_var,
-                       font=self.f_small, bg=CARD, fg=RED,
-                       selectcolor=CARD, activebackground=CARD,
-                       command=self._save_tasks_config).pack(side="left", padx=(0, 8))
         self.restart_var = tk.BooleanVar(value=False)
-        tk.Checkbutton(shutdown_opts, text="替代为重启", variable=self.restart_var,
-                       font=self.f_small, bg=CARD, fg=TEXT_SUB,
-                       selectcolor=CARD, activebackground=CARD,
-                       command=self._save_tasks_config).pack(side="left", padx=(0, 8))
-        tk.Label(shutdown_opts, text="（关闭模拟器后自动执行）", font=("Microsoft YaHei", 8),
-                 bg=CARD, fg=TEXT_LIGHT).pack(side="left")
+        tk.Checkbutton(s_act, text="改为重启", variable=self.restart_var,
+                       command=self._save_tasks_config, font=self.f_small,
+                       bg=CARD, fg=TEXT_SUB, selectcolor=CARD, activebackground=CARD,
+                       activeforeground=TEXT).pack(side="right", padx=6)
+        tk.Checkbutton(s_act, text="关闭后关机", variable=self.shutdown_var,
+                       command=self._save_tasks_config, font=self.f_small,
+                       bg=CARD, fg=TEXT_SUB, selectcolor=CARD, activebackground=CARD,
+                       activeforeground=TEXT).pack(side="right")
 
-        # 开机自启选项
-        auto_f = tk.Frame(c1, bg=CARD)
-        auto_f.pack(fill="x", pady=(4, 0))
-        tk.Checkbutton(auto_f, text="开机自启勾选的实例", variable=self.auto_launch_var,
-                       font=self.f_small, bg=CARD, fg=TEXT_SUB,
-                       selectcolor=CARD, activebackground=CARD,
-                       command=self._save_tasks_config).pack(side="left")
+        # 定时启动
+        ln_panel = panel(p, "定时启动", GREEN)
+        self.launch_tasks_frame = tk.Frame(ln_panel, bg=CARD)
+        self.launch_tasks_frame.pack(fill="x")
+        l_act = tk.Frame(ln_panel, bg=CARD); l_act.pack(fill="x", pady=(10, 0))
+        RoundedButton(l_act, text="新建任务", command=self._add_launch_task,
+                      bg=GREEN, font=self.f_body, padx=12).pack(side="left", padx=(0, 6))
+        RoundedButton(l_act, text="全部启动", command=self._start_all_launch,
+                      bg=SLATE, font=self.f_small, padx=10).pack(side="left", padx=(0, 6))
+        RoundedButton(l_act, text="全部停止", command=self._stop_all_launch,
+                      bg=SLATE, font=self.f_small, padx=10).pack(side="left")
 
-        # 分割 + 定时启动
-        tk.Frame(c1, bg=BORDER, height=1).pack(fill="x", pady=(4, 4))
-        section_title(c1, "定时启动", GREEN)
+        # ================================================================
+        # 诊断页
+        # ================================================================
+        p = scroll_inner["诊断"]
+        env = panel(p, "运行环境诊断", ACCENT)
+        self.env_score_var = tk.StringVar(value="待检测")
+        # 评分标签此前只有变量没有控件，_update_env_display 直接 .config() 会抛
+        # AttributeError（被静默 except 吞掉），诊断页因此一直半更新。
+        self.env_score_lbl = tk.Label(env, textvariable=self.env_score_var,
+                                      font=self.f_sec, bg=CARD, fg=TEXT_SUB,
+                                      anchor="w")
+        self.env_score_lbl.pack(fill="x", pady=(0, 8))
+        self.env_frame = tk.Frame(env, bg=CARD); self.env_frame.pack(fill="x")
+        self._rebuild_env_ui([])
+        env_btns = tk.Frame(env, bg=CARD); env_btns.pack(fill="x", pady=(12, 0))
+        self.env_scan_btn = RoundedButton(env_btns, text="开始检测", command=self._on_env_scan,
+                                          bg=ACCENT, font=self.f_body, padx=12)
+        self.env_scan_btn.pack(side="left", padx=(0, 6))
+        self.env_fix_btn = RoundedButton(env_btns, text="一键修复", command=self._on_env_fix,
+                                         bg=RED, font=self.f_body, padx=12)
+        self.env_fix_btn.pack_forget()
+        self.env_status_var = tk.StringVar(value="点击「开始检测」查看兼容性")
+        tk.Label(env_btns, textvariable=self.env_status_var, font=self.f_small,
+                 bg=CARD, fg=TEXT_SUB).pack(side="left", padx=8)
+        # 详情区
+        detail_panel = panel(p, "检测详情", TEXT_SUB)
+        self.env_detail_text = tk.Text(detail_panel, font=("Consolas", 9),
+                                        bg=TEXT_AREA, fg=TEXT, height=10, wrap="word",
+                                        relief="flat", bd=0, highlightthickness=0,
+                                        insertbackground=TEXT, padx=10, pady=8)
+        self.env_detail_text.pack(fill="both", expand=True)
+        self.env_detail_text.insert("1.0", "等待检测...")
+        self.env_detail_text.config(state="disabled")
 
-        launch_scroll_f = tk.Frame(c1, bg=CARD)
-        launch_scroll_f.pack(fill="both", expand=True)
-        launch_canvas = tk.Canvas(launch_scroll_f, bg=CARD, highlightthickness=0, height=100)
-        launch_sb = ttk.Scrollbar(launch_scroll_f, orient="vertical", command=launch_canvas.yview)
-        self.launch_tasks_frame = tk.Frame(launch_canvas, bg=CARD)
-        def _set_launch_sr(e, c=launch_canvas):
-            try:
-                b = c.bbox("all")
-                if b:
-                    c.configure(scrollregion=b)
-            except Exception:
-                pass
-        self.launch_tasks_frame.bind("<Configure>", _set_launch_sr)
-        launch_canvas.create_window((0, 0), window=self.launch_tasks_frame, anchor="nw", tags="inner")
-        launch_canvas.configure(yscrollcommand=launch_sb.set)
-        launch_canvas.pack(side="left", fill="both", expand=True)
-        launch_sb.pack(side="right", fill="y")
-        self._launch_canvas = launch_canvas
+        # ================================================================
+        # 日志页 — 文本框自己滚动，页面不再套滚动区
+        # ================================================================
+        p = pages["日志"]
+        log_outer = tk.Frame(p, bg=BORDER)
+        log_outer.pack(fill="both", expand=True, padx=14, pady=(10, 10))
+        log_panel = tk.Frame(log_outer, bg=CARD)
+        log_panel.pack(fill="both", expand=True, padx=1, pady=1)
+        log_head = tk.Frame(log_panel, bg=CARD)
+        log_head.pack(fill="x", padx=16, pady=(12, 8))
+        tk.Frame(log_head, bg=TEXT_SUB, width=3, height=14).pack(side="left", padx=(0, 8))
+        tk.Label(log_head, text="运行日志", font=self.f_sec,
+                 bg=CARD, fg=TEXT).pack(side="left")
+        RoundedButton(log_head, text="复制", command=self._copy_log,
+                      bg=SLATE, font=self.f_small, padx=10, pady=1
+                      ).pack(side="right", padx=(6, 0))
+        RoundedButton(log_head, text="清空", command=self._clear_log_display,
+                      bg=SLATE, font=self.f_small, padx=10, pady=1
+                      ).pack(side="right")
+        tk.Frame(log_panel, bg=BORDER, height=1).pack(fill="x")
+        log_area = tk.Frame(log_panel, bg=CARD)
+        log_area.pack(fill="both", expand=True)
+        self._log_text = tk.Text(log_area, bg=TEXT_AREA, fg=TEXT_SUB,
+                                  font=("Consolas", 9), bd=0, wrap="word",
+                                  state="disabled", relief="flat",
+                                  highlightthickness=0, insertbackground=TEXT,
+                                  padx=12, pady=10)
+        log_sb = ttk.Scrollbar(log_area, orient="vertical", command=self._log_text.yview)
+        self._log_text.configure(yscrollcommand=log_sb.set)
+        log_sb.pack(side="right", fill="y")
+        self._log_text.pack(side="left", fill="both", expand=True)
 
-        lbtn = tk.Frame(c1, bg=CARD)
-        lbtn.pack(fill="x", pady=(4, 0))
-        RoundedButton(lbtn, text="新建", command=self._add_launch_task,
-                      bg=GREEN, fg="white", font=self.f_body, padx=8, pady=1).pack(side="left", padx=(0, 4))
-        RoundedButton(lbtn, text="全部启动", command=lambda: self._start_all_launch(),
-                      bg=GREEN, fg="white", font=self.f_small, padx=8).pack(side="left", padx=(0, 4))
-        RoundedButton(lbtn, text="停止", command=lambda: self._stop_all_launch(),
-                      bg=TEXT_SUB, fg="white", font=self.f_small, padx=8).pack(side="left")
+        # ================================================================
+        # 分段标签交互
+        # ================================================================
+        nav_btns = {}
+        nav_labels = ["实例", "任务", "诊断", "日志"]
 
-        # ============================================================
-        # 底部栏
-        # ============================================================
-        bt = tk.Frame(main_frame, bg=BG)
-        bt.pack(fill="x", pady=(4, 0))
-        tk.Checkbutton(bt, text="开机自启", variable=self.auto_start_var,
-                       font=self.f_small, bg=BG, fg=TEXT_SUB,
-                       selectcolor=CARD, activebackground=BG,
-                       command=self._on_auto_start_toggle).pack(side="left")
-        RoundedButton(bt, text="最小化", command=self._minimize_to_tray,
-                      bg=TEXT_LIGHT, fg="white", font=self.f_small, padx=10).pack(side="right")
+        def _switch_page(name):
+            """切换页面并更新分段标签选中态"""
+            for n, pg in pages.items():
+                if n == name:
+                    pg.pack(fill="both", expand=True, in_=content)
+                else:
+                    pg.pack_forget()
+            for n, w in nav_btns.items():
+                active = (n == name)
+                w["frame"].configure(bg=CARD if active else SEGMENT_BG)
+                w["label"].configure(bg=CARD if active else SEGMENT_BG,
+                                     fg=PRIMARY if active else TEXT_SUB,
+                                     font=self.f_body_bold if active else self.f_body)
 
-        # 底栏
-        ft = tk.Frame(root, bg=BG, height=16)
-        ft.pack(fill="x")
-        tk.Label(ft, text="v4.3 · 环境检测 · 模拟器管理 · 定时任务 · 关机联动",
-                 font=("Microsoft YaHei", 7), bg=BG, fg=TEXT_LIGHT).pack(expand=True)
+        for name in nav_labels:
+            btn_frame = tk.Frame(seg, bg=SEGMENT_BG, cursor="hand2")
+            btn_frame.pack(side="left", padx=2, pady=2)
+            text_lbl = tk.Label(btn_frame, text=name, font=self.f_body, width=6,
+                                bg=SEGMENT_BG, fg=TEXT_SUB, cursor="hand2",
+                                padx=8, pady=6)
+            text_lbl.pack()
+            nav_btns[name] = {"frame": btn_frame, "label": text_lbl}
+            for wgt in (btn_frame, text_lbl):
+                wgt.bind("<Button-1>", lambda e, n=name: _switch_page(n))
 
-        # 统一滚轮处理：所有 widget 已创建完毕，可以安全引用所有变量
-        self._canvas_scroll_map = {
-            id(main_canvas): main_canvas,
-            id(shutdown_canvas): shutdown_canvas,
-            id(launch_canvas): launch_canvas,
-            id(shutdown_sb): shutdown_canvas,
-            id(launch_sb): launch_canvas,
-            id(main_scrollbar): main_canvas,
-        }
-        def _on_mw(event, canvas=None):
-            if canvas is not None:
-                canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
-                return
-            w = event.widget
-            while w:
-                wid = id(w)
-                if wid in self._canvas_scroll_map:
-                    self._canvas_scroll_map[wid].yview_scroll(
-                        int(-1 * (event.delta / 120)), "units")
-                    return
-                w = getattr(w, "master", None)
+        # 滚轮只需要在启动时绑定一次：所有页面靠 canvas 上的标记被统一分发
+        root.bind_all("<MouseWheel>", _global_mousewheel)
 
-        # 直接绑定到每个 Canvas
-        main_canvas.bind("<MouseWheel>", lambda e: _on_mw(e, main_canvas))
-        shutdown_canvas.bind("<MouseWheel>", lambda e: _on_mw(e, shutdown_canvas))
-        launch_canvas.bind("<MouseWheel>", lambda e: _on_mw(e, launch_canvas))
+        # 默认显示实例页
+        _switch_page("实例")
+
+        # 为兼容旧代码：self._workspace 指向一个假对象
+        # 旧代码用 self._workspace.select(log_page) 切到日志页
+        class _FakeWorkspace:
+            def __init__(self, switch_fn, log_p):
+                self._switch = switch_fn
+                self._log = log_p
+            def select(self, _=None):
+                self._switch("日志")
+        self._workspace = _FakeWorkspace(_switch_page, pages["日志"])
+
 
     # ---------- 任务共享逻辑 ----------
 
@@ -2039,29 +2131,31 @@ class EmulatorShutdownApp:
         mode_var = tk.StringVar(value="定点" if mode == "fixed" else "倒计时")
         mode_combo = ttk.Combobox(row, textvariable=mode_var,
                                    values=["定点", "倒计时"], width=4,
-                                   state="readonly", font=("Microsoft YaHei", 9))
-        mode_combo.pack(side="left", padx=(0, 3))
+                                   state="readonly", font=("Microsoft YaHei", 9),
+                                   style="Dark.TCombobox")
+        mode_combo.pack(side="left", padx=(0, 6))
 
         # 时间输入
         tf = tk.Frame(row, bg=CARD)
         tf.pack(side="left")
         ff = tk.Frame(tf, bg=CARD)
-        h_spin = ttk.Spinbox(ff, from_=0, to=23, width=2,
+        h_spin = ttk.Spinbox(ff, from_=0, to=23, width=2, style="Dark.TSpinbox",
                               font=("Consolas", 9), format="%02.0f")
         h_spin.pack(side="left")
         h_spin.set(f"{hour:02d}")
         tk.Label(ff, text=":", font=("Consolas", 9), bg=CARD, fg=TEXT).pack(side="left")
-        m_spin = ttk.Spinbox(ff, from_=0, to=59, width=2,
+        m_spin = ttk.Spinbox(ff, from_=0, to=59, width=2, style="Dark.TSpinbox",
                               font=("Consolas", 9), format="%02.0f")
         m_spin.pack(side="left")
         m_spin.set(f"{minute:02d}")
 
         cf = tk.Frame(tf, bg=CARD)
-        cd_spin = ttk.Spinbox(cf, from_=1, to=999, width=3, font=("Consolas", 9))
+        cd_spin = ttk.Spinbox(cf, from_=1, to=999, width=3,
+                              style="Dark.TSpinbox", font=("Consolas", 9))
         cd_spin.pack(side="left")
         cd_spin.set(str(cd_min))
         tk.Label(cf, text="分", font=("Microsoft YaHei", 9),
-                 bg=CARD, fg=TEXT_SUB).pack(side="left", padx=1)
+                 bg=CARD, fg=TEXT_SUB).pack(side="left", padx=2)
 
         def _switch_mode():
             m = mode_var.get()
@@ -2084,16 +2178,16 @@ class EmulatorShutdownApp:
         # 状态
         st_lbl = tk.Label(row, text="待启动", font=("Microsoft YaHei", 9),
                           fg=TEXT_LIGHT, bg=CARD, anchor="w")
-        st_lbl.pack(side="left", padx=(6, 0))
+        st_lbl.pack(side="left", padx=(8, 0))
 
         # 按钮（command 稍后由调用方绑定）
-        act_btn = RoundedButton(row, text="▶",
-                                 bg=color, fg="white",
-                                 font=("Consolas", 9, "bold"), padx=6, pady=0)
-        act_btn.pack(side="right", padx=(2, 0))
-        RoundedButton(row, text="x", command=lambda: on_delete(),
-                      bg=TEXT_LIGHT, fg="white",
-                      font=("Consolas", 9, "bold"), padx=4, pady=0).pack(side="right", padx=(2, 0))
+        act_btn = RoundedButton(row, text="启动",
+                                 bg=color, font=self.f_small, padx=10, pady=1)
+        act_btn.pack(side="right", padx=(4, 0))
+        RoundedButton(row, text="删除", command=lambda: on_delete(),
+                      bg=WHITE, variant="outline-danger",
+                      font=self.f_small, padx=10, pady=1
+                      ).pack(side="right", padx=(6, 0))
 
         task["en_var"] = en_var
         task["frame"] = frame
@@ -2177,7 +2271,7 @@ class EmulatorShutdownApp:
         t["remaining"] = int(ts - time.time())
         t["thread"] = threading.Thread(target=self._make_loop_fn(t, time_up_fn, update_fn), daemon=True)
         t["thread"].start()
-        t["vars"]["act_btn"].config_bg(TEXT_LIGHT); t["vars"]["act_btn"].set_text("||")
+        t["vars"]["act_btn"].config_bg(TEXT_LIGHT); t["vars"]["act_btn"].set_text("暂停")
         update_fn(t)
         self._save_tasks_config()
 
@@ -2192,7 +2286,7 @@ class EmulatorShutdownApp:
                     pass
                 t[k] = None
         t["thread"] = None
-        t["vars"]["act_btn"].config_bg(color); t["vars"]["act_btn"].set_text("▶")
+        t["vars"]["act_btn"].config_bg(color); t["vars"]["act_btn"].set_text("启动")
         t["vars"]["st_lbl"].config(text="待启动", fg=TEXT_LIGHT)
         self._save_tasks_config()
 
@@ -2231,7 +2325,7 @@ class EmulatorShutdownApp:
         t["thread"] = threading.Thread(target=self._make_loop_fn(t, _tu_fn, _upd_fn), daemon=True)
         t["thread"].start()
         t["vars"]["act_btn"].config_bg(TEXT_LIGHT)
-        t["vars"]["act_btn"].set_text("||")
+        t["vars"]["act_btn"].set_text("暂停")
         _upd_fn(t)
         self._save_tasks_config()
 
@@ -2262,7 +2356,7 @@ class EmulatorShutdownApp:
         t["running"] = True
         t["thread"] = threading.Thread(target=self._make_loop_fn(t, t["_time_up_fn"], t["_update_fn"]), daemon=True)
         t["thread"].start()
-        t["vars"]["act_btn"].config_bg(TEXT_LIGHT); t["vars"]["act_btn"].set_text("||")
+        t["vars"]["act_btn"].config_bg(TEXT_LIGHT); t["vars"]["act_btn"].set_text("暂停")
         t["vars"]["st_lbl"].config(text=f"{target.strftime('%m-%d')} {h:02d}:{m:02d}", fg=status_fg)
         self._save_tasks_config()
 
@@ -2279,7 +2373,7 @@ class EmulatorShutdownApp:
                         pass
                     task[k] = None
             task["vars"]["act_btn"].config_bg(color)
-            task["vars"]["act_btn"].set_text("▶")
+            task["vars"]["act_btn"].set_text("启动")
             task["vars"]["st_lbl"].config(text="已禁用", fg=TEXT_LIGHT)
 
         self._save_tasks_config()
@@ -2295,7 +2389,7 @@ class EmulatorShutdownApp:
             if t["running"]:
                 t["running"] = False
                 t["vars"]["act_btn"].config_bg(color)
-                t["vars"]["act_btn"].set_text("▶")
+                t["vars"]["act_btn"].set_text("启动")
                 t["vars"]["st_lbl"].config(text="已停止", fg=TEXT_LIGHT)
 
         self._save_tasks_config()
@@ -2335,7 +2429,7 @@ class EmulatorShutdownApp:
             _log_info(f"定时执行: id={t.get('id')} 类型={t.get('type')}")
             t["running"] = False
             t["_executing"] = True
-            t["vars"]["act_btn"].set_text("…")
+            t["vars"]["act_btn"].set_text("处理中")
             t["vars"]["st_lbl"].config(text="执行中...", fg=YELLOW)
             self._save_tasks_config()
 
@@ -2350,7 +2444,7 @@ class EmulatorShutdownApp:
                         fg=GREEN if fail_count == 0 else YELLOW)
                     if shutdown_executed:
                         t["vars"]["st_lbl"].config(text="关机中...", fg=RED)
-                        t["vars"]["act_btn"].config_bg(color); t["vars"]["act_btn"].set_text("▶")
+                        t["vars"]["act_btn"].config_bg(color); t["vars"]["act_btn"].set_text("启动")
                     elif t["mode"] == "fixed":
                         # P0 修复: 若执行期间用户已手动重启该任务，跳过自动重置，避免双循环
                         if not t["running"] and not t.get("_executing"):
@@ -2402,9 +2496,9 @@ class EmulatorShutdownApp:
                 should_restart=self.restart_var.get(),
                 mumu_vms_dir=self._get_mumu_vms_dir(),
             ))
-        RoundedButton(ui["row"], text="5s", command=_test_5s,
-                      bg=ACCENT, fg="white",
-                      font=("Consolas", 9), padx=4, pady=0).pack(side="right", padx=(2, 0))
+        RoundedButton(ui["row"], text="测试", command=_test_5s,
+                      bg=PRIMARY, fg="white",
+                      font=("Microsoft YaHei", 9), padx=4, pady=0).pack(side="right", padx=(2, 0))
         return task
 
     # ---------- 任务管理 ----------
@@ -2484,24 +2578,9 @@ class EmulatorShutdownApp:
             _log_info(f"定时执行(启动): id={t.get('id')} 实例数={len(t.get('instances',[]))}")
             t["running"] = False
             t["_executing"] = True
-            t["vars"]["act_btn"].set_text("…")
+            t["vars"]["act_btn"].set_text("处理中")
             t["vars"]["st_lbl"].config(text="启动中...", fg=YELLOW)
             self._save_tasks_config()
-
-            # 读路径：自动检测（不依赖配置文件，跨电脑可用）
-            dnconsole = self._ld_paths.get("dnconsole") if self._ld_paths else None
-            mumu_path = self._mumu_path
-            if not dnconsole or not os.path.isfile(dnconsole):
-                from ld_instance_manager import auto_detect_paths, auto_detect_mumu
-                _detected = auto_detect_paths()
-                dnconsole = _detected.get("dnconsole", "") or dnconsole
-                if not mumu_path or not os.path.isfile(mumu_path):
-                    mumu_path = _detected.get("mumu_manager_path", "")
-                if not mumu_path or not os.path.isfile(mumu_path):
-                    info = auto_detect_mumu()
-                    if info.get("manager_path"):
-                        mumu_path = info["manager_path"]
-                    _log_info(f"_time_up: 自动探测 dnconsole={dnconsole}, mumu_path={mumu_path}")
 
             instances = t["instances"][:]
             if not instances:
@@ -2514,31 +2593,50 @@ class EmulatorShutdownApp:
             ld_names = [n for n in instances if not n.startswith("mumu_")]
             mumu_keys = [n for n in instances if n.startswith("mumu_")]
 
-            # 仅在有 LD 实例时才需要 dnconsole
-            if ld_names:
-                if dnconsole and os.path.isfile(dnconsole):
-                    self._ld_paths["dnconsole"] = dnconsole
-                    _log_info(f"_time_up: 路径就绪 dnconsole={dnconsole}")
-                else:
-                    _log_error(f"_time_up: 有 LD 实例({len(ld_names)}个)但 dnconsole 不可用，跳过启动")
-                    t["vars"]["st_lbl"].config(text="未找到 dnconsole", fg=RED)
-                    t["_executing"] = False
-                    return
-            if mumu_path:
-                self._mumu_path = mumu_path
-            _log_info(f"_time_up: 路径确认 ld_names={len(ld_names)}个 mumu_keys={len(mumu_keys)}个 dnconsole={bool(dnconsole)} mumu_path={bool(mumu_path)}")
+            def _set_status(text, color):
+                """工作线程回主线程更新状态标签"""
+                try:
+                    self.root.after(0, lambda: t["vars"]["st_lbl"].config(text=text, fg=color))
+                except Exception:
+                    pass
 
             def _work():
                 try:
+                    # 读路径：自动检测（不依赖配置文件，跨电脑可用）。
+                    # auto_detect_paths / auto_detect_mumu 会全盘遍历并调用 PowerShell，
+                    # 放在主线程会把界面卡住几十秒，必须在这里解析。
+                    dnconsole = self._ld_paths.get("dnconsole") if self._ld_paths else None
+                    mumu_path = self._mumu_path
+                    if not dnconsole or not os.path.isfile(dnconsole):
+                        from ld_instance_manager import auto_detect_paths, auto_detect_mumu
+                        _detected = auto_detect_paths()
+                        dnconsole = _detected.get("dnconsole", "") or dnconsole
+                        if not mumu_path or not os.path.isfile(mumu_path):
+                            mumu_path = _detected.get("mumu_manager_path", "")
+                        if not mumu_path or not os.path.isfile(mumu_path):
+                            info = auto_detect_mumu()
+                            if info.get("manager_path"):
+                                mumu_path = info["manager_path"]
+                        _log_info(f"_time_up: 自动探测 dnconsole={dnconsole}, mumu_path={mumu_path}")
+
+                    # 仅在有 LD 实例时才需要 dnconsole
+                    if ld_names and not (dnconsole and os.path.isfile(dnconsole)):
+                        _log_error(f"_time_up: 有 LD 实例({len(ld_names)}个)但 dnconsole 不可用，跳过启动")
+                        _set_status("未找到 dnconsole", RED)
+                        self.root.after(0, lambda: t.__setitem__("_executing", False))
+                        return
+                    if ld_names:
+                        self._ld_paths["dnconsole"] = dnconsole
+                        _log_info(f"_time_up: 路径就绪 dnconsole={dnconsole}")
+                    if mumu_path:
+                        self._mumu_path = mumu_path
+                    _log_info(f"_time_up: 路径确认 ld_names={len(ld_names)}个 mumu_keys={len(mumu_keys)}个 dnconsole={bool(dnconsole)} mumu_path={bool(mumu_path)}")
+
                     total = len(instances)
                     ok = 0
 
-                    # 读取启动间隔（LD 和 MuMu 共用）
-                    _interval = 5
-                    try:
-                        _interval = int(self.launch_interval_var.get())
-                    except (ValueError, TypeError):
-                        pass
+                    # 读取启动间隔（LD 和 MuMu 共用；读镜像值，工作线程不碰 Tk 变量）
+                    _interval = self._read_launch_interval()
 
 # LDPlayer
                     if ld_names:
@@ -2641,9 +2739,9 @@ class EmulatorShutdownApp:
                 return
             self._toast("测试-启动", f"5秒后启动 {len(instances)} 个实例", 3000)
             self.root.after(5000, lambda: self._exec_test_launch(instances))
-        RoundedButton(ui["row"], text="5s", command=_test_5s,
-                      bg=ACCENT, fg="white",
-                      font=("Consolas", 9), padx=4, pady=0).pack(side="right", padx=(2, 0))
+        RoundedButton(ui["row"], text="测试", command=_test_5s,
+                      bg=PRIMARY, fg="white",
+                      font=("Microsoft YaHei", 9), padx=4, pady=0).pack(side="right", padx=(2, 0))
         return task
 
     def _pick_instances(self, task, btn):
@@ -2671,29 +2769,37 @@ class EmulatorShutdownApp:
         f.pack(fill="both", expand=True, padx=12)
 
         # Canvas + 滚动条
-        canvas = tk.Canvas(f, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
-        sb = tk.Scrollbar(f, orient="vertical", command=canvas.yview,
-                          width=16, bg=BORDER, troughcolor=BG)
+        canvas = tk.Canvas(f, bg=CARD, highlightthickness=1,
+                           highlightbackground=BORDER, yscrollincrement=1)
+        sb = ttk.Scrollbar(f, orient="vertical", command=canvas.yview)
         inner = tk.Frame(canvas, bg=CARD)
-        def _set_dialog_sr(e, c=canvas):
+
+        def _set_dialog_sr(e=None, c=canvas):
             try:
                 b = c.bbox("all")
                 if b:
                     c.configure(scrollregion=b)
             except Exception:
                 pass
+
+        def _set_dialog_width(event, c=canvas):
+            try:
+                c.itemconfigure("inner", width=event.width)
+            except Exception:
+                pass
+
         inner.bind("<Configure>", _set_dialog_sr)
+        canvas.bind("<Configure>", _set_dialog_width)
         canvas.create_window((0, 0), window=inner, anchor="nw", tags="inner")
         canvas.configure(yscrollcommand=sb.set)
 
         canvas.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
 
-        # 鼠标滚轮支持
-        def _on_mousewheel(event):
-            canvas.yview_scroll(-1 * (event.delta // 120), "units")
-        inner.bind("<MouseWheel>", _on_mousewheel)
-        canvas.bind("<MouseWheel>", _on_mousewheel)
+        # 交给全局滚轮分发：旧的本地绑定在鼠标悬停于勾选行上时不生效
+        # （Tk 事件不会从子控件冒泡到父 Frame），是"滚轮时灵时不灵"的根源
+        canvas._scroll_canvas = canvas
+        inner._scroll_canvas = canvas
 
         vars_dict = {}
 
@@ -3012,18 +3118,46 @@ class EmulatorShutdownApp:
                 self._inline_start_launch(t)
 
     def _toast(self, title, message, duration=3000):
-        """右下角自动消失的通知（不阻塞操作）"""
+        """右下角自动消失的通知（不阻塞操作）。
+
+        只维护一个通知窗口：复用同一个 Toplevel 并重置计时。
+        旧实现每次新建一个置顶无边框窗口，批量操作时几个通知会同时叠在
+        屏幕右下角把画面盖住，而且无边框窗口不进任务栏、没有标题栏，
+        想关都关不掉，只能干等它自己消失。
+        """
+        # 工作线程调用时必须回到主线程再建窗口，否则非主线程操作 Tk 会死锁
+        if threading.current_thread() is not threading.main_thread():
+            try:
+                self.root.after(0, lambda: self._toast(title, message, duration))
+            except Exception as _e:
+                _log_error("_toast 回到主线程失败", _e)
+            return
         try:
-            win = tk.Toplevel(self.root)
-            win.overrideredirect(True)
-            win.attributes("-topmost", True)
-            win.configure(bg="#333")
-            # 标题
-            tk.Label(win, text=title, font=("Microsoft YaHei", 10, "bold"),
-                     bg="#444", fg="white", padx=12, pady=4).pack(fill="x")
-            # 内容
-            tk.Label(win, text=message, font=("Microsoft YaHei", 9),
-                     bg="#333", fg="#ddd", padx=12, pady=8).pack()
+            win = getattr(self, '_toast_win', None)
+            if win is None or not win.winfo_exists():
+                win = tk.Toplevel(self.root)
+                win.overrideredirect(True)
+                win.attributes("-topmost", True)
+                win.configure(bg=BORDER)
+                body = tk.Frame(win, bg=TOAST_BG)
+                body.pack(fill="both", expand=True, padx=1, pady=1)
+                title_lbl = tk.Label(body, font=("Microsoft YaHei", 10, "bold"),
+                                     bg=TOAST_TITLE_BG, fg=TOAST_FG, padx=12, pady=5,
+                                     anchor="w")
+                title_lbl.pack(fill="x")
+                msg_lbl = tk.Label(body, font=("Microsoft YaHei", 9),
+                                   bg=TOAST_BG, fg=TOAST_SUB_FG, padx=12, pady=9,
+                                   anchor="w", justify="left")
+                msg_lbl.pack(fill="x")
+                # 点一下就能收起来，不必等它自己消失
+                for wgt in (win, body, title_lbl, msg_lbl):
+                    wgt.bind("<Button-1>", lambda e: self._hide_toast())
+                self._toast_win = win
+                self._toast_title = title_lbl
+                self._toast_msg = msg_lbl
+            self._toast_title.configure(text=title)
+            self._toast_msg.configure(text=message)
+
             # 定位到右下角
             win.update_idletasks()
             sw = win.winfo_screenwidth()
@@ -3031,9 +3165,28 @@ class EmulatorShutdownApp:
             ww = win.winfo_reqwidth()
             wh = win.winfo_reqheight()
             win.geometry(f"+{sw-ww-20}+{sh-wh-60}")
-            win.after(duration, win.destroy)
+            win.deiconify()
+            win.lift()
+
+            # 计时器排在与取消同一个控件（root）上，避免跨控件 after_cancel
+            if getattr(self, '_toast_timer', None):
+                try:
+                    self.root.after_cancel(self._toast_timer)
+                except Exception:
+                    pass
+            self._toast_timer = self.root.after(max(500, int(duration)), self._hide_toast)
         except Exception as _e:
             _log_error("[TOAST]", _e)  # toast 失败不影响主流程
+
+    def _hide_toast(self):
+        """收起通知窗口（保留实例，下次直接复用）"""
+        self._toast_timer = None
+        win = getattr(self, '_toast_win', None)
+        if win is not None:
+            try:
+                win.withdraw()
+            except Exception:
+                pass
 
     def _init_instance_manager(self):
         """初始化实例管理器：加载保存路径，缺失时自动搜索"""
@@ -3074,9 +3227,10 @@ class EmulatorShutdownApp:
                     # 统一调用 auto_detect_paths()（进程→注册表→快捷方式→磁盘遍历）
                     from ld_instance_manager import auto_detect_paths
                     detected = auto_detect_paths()
-                    self._apply_detected_paths(detected)
+                    # 必须回到主线程写 Tk 控件和变量，工作线程直接操作会死锁
+                    self.root.after(0, lambda d=detected: self._apply_detected_paths(d))
                 except Exception as _e:
-                    pass
+                    _log_error("自动探测模拟器路径失败", _e)
                 self.root.after(0, self._save_all_paths)
                 self.root.after(0, self._scan_and_display_instances)
             threading.Thread(target=_work, daemon=True).start()
@@ -3085,6 +3239,20 @@ class EmulatorShutdownApp:
         """保存 LDPlayer 和 MuMu 路径到内存（不写入配置文件，跨电脑可用）"""
         # 路径仅在内存中，不写入 config JSON
         _log_info(f"路径已保存到内存: LDPlayer路径={bool(self._ld_paths)}, MuMu路径={bool(self._mumu_path)}")
+
+    def _on_launch_interval_changed(self, *_args):
+        """Spinbox 变化时刷新镜像值（主线程回调）"""
+        try:
+            self._launch_interval_cache = max(0, int(self.launch_interval_var.get()))
+        except (ValueError, TypeError):
+            pass
+
+    def _read_launch_interval(self, default=5):
+        """读取启动间隔秒数。工作线程也能安全调用（读的是镜像值而非 Tk 变量）"""
+        value = getattr(self, '_launch_interval_cache', default)
+        if not isinstance(value, int) or value < 0:
+            return default
+        return value
 
     def _validate_ld_path(self, raw_path):
         """验证并保存 LDPlayer 路径"""
@@ -3142,20 +3310,14 @@ class EmulatorShutdownApp:
         if not path:
             _log_error("[MUMU] 路径为空")
             return False
-        if os.path.isdir(path):
-            for sub in ["", "nx_main"]:
-                candidate = os.path.join(path, sub, "MuMuManager.exe")
-                exists = os.path.isfile(candidate)
-                _log_error(f"[MUMU] 尝试 {candidate}: {'找到' if exists else '不存在'}")
-                if exists:
-                    path = candidate
-                    break
-        else:
-            _log_error(f"[MUMU] 不是目录，当文件处理: {path}")
-        _log_error(f"[MUMU] 最终路径: {path}, 存在={os.path.isfile(path) if path else False}")
-        if not os.path.isfile(path) or "MuMuManager" not in os.path.basename(path):
-            _log_error("[MUMU] 验证失败: 不存在或文件名不含 MuMuManager")
+        # 目录和 exe 都接受：用户通常只有安装目录，exe 的位置/名字随版本会变
+        from ld_instance_manager import resolve_mumu_manager
+        resolved = resolve_mumu_manager(path)
+        _log_error(f"[MUMU] 解析结果: {resolved}")
+        if not resolved:
+            _log_error("[MUMU] 验证失败: 该路径下找不到 MuMuManager.exe")
             return False
+        path = resolved
         self._mumu_path = path
         self.mumu_path_var.set(path)
         self.mumu_path_entry.config(fg=TEXT)
@@ -3231,44 +3393,102 @@ class EmulatorShutdownApp:
         self._scan_and_display_instances()
 
     def _manual_select_mumu_path(self):
-        """手动选择 MuMuManager.exe 路径"""
-        path = filedialog.askopenfilename(
-            title="选择 MuMuManager.exe",
-            filetypes=[("可执行文件", "MuMuManager.exe"), ("所有文件", "*.*")]
-        )
+        """手动选择 MuMu 安装目录
+
+        让用户钻进 nx_main 去挑 MuMuManager.exe 是不合理的：那个 exe 的
+        位置和名字会随版本变，而安装目录才是稳定的。所以选文件夹，
+        再由 resolve_mumu_manager 自己定位 exe。
+        """
+        path = filedialog.askdirectory(
+            title="选择 MuMu 模拟器安装目录（例如 …\\MuMu Player 12）")
         if not path:
             return
-        if not os.path.isfile(path) or "MuMuManager" not in os.path.basename(path):
-            messagebox.showerror("错误", "请选择 MuMuManager.exe 文件")
+        from ld_instance_manager import resolve_mumu_manager
+        exe = resolve_mumu_manager(path)
+        if not exe:
+            messagebox.showerror(
+                "错误",
+                "在所选目录下没找到 MuMuManager.exe。\n\n"
+                "请选择 MuMu 的安装目录（里面应该有 nx_main 子目录），\n"
+                f"当前选择：{path}")
             return
-        self._mumu_path = path
-        self.mumu_path_var.set(path)
-        self.mumu_path_entry.config(fg=TEXT)
+        self._set_mumu_path(exe)
         self._save_all_paths()
         self._scan_and_display_instances()
 
     def _get_mumu_vms_dir(self):
-        """从 _mumu_path 计算 MuMu vms 目录"""
+        """从 _mumu_path 计算 MuMu vms 目录（找不到时按版本无关的候选列表再找一次）"""
         if not self._mumu_path:
             return None
         mgr_dir = os.path.dirname(self._mumu_path)
         install_dir = os.path.dirname(mgr_dir)
         vms = os.path.join(install_dir, "vms")
-        return vms if os.path.isdir(vms) else None
+        if os.path.isdir(vms):
+            return vms
+        # 实例可能放在别处（例如「文档」下的 MuMu 目录）
+        from ld_instance_manager import find_mumu_vms_dirs
+        dirs = find_mumu_vms_dirs(self._mumu_path, install_dir)
+        return dirs[0] if dirs else None
+
+    def _set_mumu_path(self, path):
+        """主线程更新 MuMu 路径（变量 + 输入框 + 内存缓存）"""
+        if not path:
+            return
+        self._mumu_path = path
+        if hasattr(self, 'mumu_path_var'):
+            self.mumu_path_var.set(path)
+        if hasattr(self, 'mumu_path_entry'):
+            self.mumu_path_entry.config(fg=TEXT)
 
     def _refresh_instances(self):
         """刷新实例列表：重新扫描实例 + 尝试补全缺失路径"""
-        # 如果 MuMu 路径未设置，再次检测
-        if not self._mumu_path or not os.path.isfile(self._mumu_path):
+        self._scan_and_display_instances()
+        # MuMu 路径未设置时再查一次快捷方式。find_emulator_from_shortcuts 会调
+        # PowerShell（超时 15 秒），必须放后台线程，否则点一下卡 15 秒。
+        if self._mumu_path and os.path.isfile(self._mumu_path):
+            return
+        if getattr(self, '_shortcut_search_running', False):
+            return
+        self._shortcut_search_running = True
+
+        def _search():
             try:
                 sc = find_emulator_from_shortcuts()
-                if sc.get("mumu_manager") and os.path.isfile(sc["mumu_manager"]):
-                    self._mumu_path = sc["mumu_manager"]
-                    self.mumu_path_var.set(sc["mumu_manager"])
-                    self._save_all_paths()
-                    self.mumu_path_entry.config(fg=TEXT)
+                found = sc.get("mumu_manager") if sc else None
+                if found and os.path.isfile(found):
+                    def _apply(p=found):
+                        self._set_mumu_path(p)
+                        self._save_all_paths()
+                        self._scan_and_display_instances()
+                    self.root.after(0, _apply)
             except Exception as _e:
+                _log_error("通过快捷方式查找 MuMu 失败", _e)
+            finally:
+                self._shortcut_search_running = False
+
+        threading.Thread(target=_search, daemon=True).start()
+
+    def _schedule_rescan(self, delay_ms=500):
+        """延迟重建实例列表。
+
+        旧实现每次都是裸 after(500, ...)，连续点几个按钮就会排队多次
+        「整表销毁 + 重建」，界面明显发顿。这里先取消上一次尚未触发的请求。
+        """
+        if self._destroyed:
+            return
+        pending = getattr(self, '_rescan_timer_id', None)
+        if pending:
+            try:
+                self.root.after_cancel(pending)
+            except Exception:
                 pass
+        try:
+            self._rescan_timer_id = self.root.after(delay_ms, self._rescan_now)
+        except Exception:
+            self._rescan_timer_id = None
+
+    def _rescan_now(self):
+        self._rescan_timer_id = None
         self._scan_and_display_instances()
 
     def _scan_and_display_instances(self):
@@ -3322,6 +3542,18 @@ class EmulatorShutdownApp:
             self._instances = ld_instances
             self._mumu_instances = mumu_instances
 
+            # 内容没变就不重建：每 30 秒一次的扫描不该让整个列表闪一下
+            signature = (
+                tuple((i.get('name'), bool(i.get('running')),
+                       get_instance_summary(i.get('settings', {})).get('name', ''))
+                      for i in ld_instances),
+                tuple((i.get('index'), i.get('name'), bool(i.get('running')))
+                      for i in mumu_instances),
+            )
+            if signature == self._inst_signature and self.inst_rows_frame.winfo_children():
+                return
+            self._inst_signature = signature
+
             # ---- 无闪烁重建：隐藏→重建→显示 ----
             self.inst_rows_frame.pack_forget()
             for w in self.inst_rows_frame.winfo_children():
@@ -3330,129 +3562,104 @@ class EmulatorShutdownApp:
             self._inst_vars = []
             has_any = bool(ld_instances or mumu_instances)
 
+            def _vendor_header(text, color, buttons):
+                """厂商分组头：浅灰条 + 名称 + 该组的批量操作"""
+                hdr = tk.Frame(self.inst_rows_frame, bg=CARD_SUBTLE)
+                hdr.pack(fill="x", pady=(0, 1))
+                tk.Label(hdr, text=text, font=self.f_small, bg=CARD_SUBTLE,
+                         fg=color, padx=10, pady=5).pack(side="left")
+                for label, cmd, vari in buttons:
+                    RoundedButton(hdr, text=label, command=cmd, bg=SLATE,
+                                  variant=vari, font=self.f_small, padx=8, pady=1
+                                  ).pack(side="right", padx=(4, 6), pady=3)
+
+            def _status_cell(parent, running):
+                """状态列：小圆点 + 文字，比整块彩色标签清爽"""
+                cell = tk.Frame(parent, bg=CARD, width=80, height=22)
+                cell.pack(side="left")
+                cell.pack_propagate(False)
+                dot = tk.Frame(cell, bg=GREEN if running else TEXT_LIGHT,
+                               width=7, height=7)
+                dot.pack(side="left", padx=(2, 6))
+                dot.pack_propagate(False)
+                tk.Label(cell, text="运行中" if running else "已停止",
+                         font=self.f_small, bg=CARD,
+                         fg=GREEN if running else TEXT_LIGHT,
+                         anchor="w").pack(side="left")
+
+            def _row(parent, display_name, info_text, running, on_launch, on_stop, inst):
+                row = tk.Frame(parent, bg=CARD)
+                row.pack(fill="x")
+                var = tk.BooleanVar(value=inst['name'] in self._auto_launch_instances)
+                tk.Checkbutton(row, variable=var, bg=CARD, activebackground=CARD,
+                               selectcolor=CARD, width=3,
+                               command=self._save_auto_launch_instances
+                               ).pack(side="left", padx=(8, 0), pady=4)
+                self._inst_vars.append((var, inst))
+
+                tk.Label(row, text=display_name, font=self.f_small, bg=CARD,
+                         fg=TEXT, width=18, anchor="w").pack(side="left")
+                tk.Label(row, text=info_text, font=("Consolas", 9), bg=CARD,
+                         fg=TEXT_SUB, width=18, anchor="w").pack(side="left")
+                _status_cell(row, running)
+
+                RoundedButton(row, text="停止", command=on_stop, bg=RED,
+                              variant="outline-danger", font=self.f_small,
+                              padx=8, pady=1
+                              ).pack(side="right", padx=(4, 10))
+                RoundedButton(row, text="启动", command=on_launch, bg=GREEN,
+                              variant="outline-success", font=self.f_small,
+                              padx=8, pady=1
+                              ).pack(side="right")
+                # 行分隔线
+                tk.Frame(parent, bg=BORDER, height=1).pack(fill="x")
+
             if not has_any:
-                tk.Label(self.inst_rows_frame, text="  未找到任何实例",
-                         font=("Microsoft YaHei", 9), bg=CARD, fg=TEXT_SUB).pack(fill="x")
+                tk.Label(self.inst_rows_frame, text="未检测到实例，点击「扫描」重试",
+                         font=self.f_small, bg=CARD, fg=TEXT_SUB,
+                         pady=16).pack(fill="x")
             else:
                 # >>> LDPlayer 实例 <<<
                 if ld_instances:
-                    # 子标题
-                    ld_hdr = tk.Frame(self.inst_rows_frame, bg=BG_LIGHT)
-                    ld_hdr.pack(fill="x", pady=(0, 2))
-                    tk.Label(ld_hdr, text="  雷电模拟器", font=self.f_small,
-                             bg=BG_LIGHT, fg=PRIMARY).pack(side="left")
-                    RoundedButton(ld_hdr, text="启动全部", command=self._on_ld_launch_all,
-                                  bg=GREEN, fg="white", font=self.f_small, padx=6, pady=1).pack(side="right", padx=(0, 4))
-                    RoundedButton(ld_hdr, text="关闭全部", command=self._on_ld_shutdown_all,
-                                  bg=RED, fg="white", font=self.f_small, padx=6, pady=1).pack(side="right", padx=(0, 4))
-
+                    _vendor_header("雷电模拟器", PRIMARY, [
+                        ("关闭全部", self._on_ld_shutdown_all, "outline-danger"),
+                        ("启动全部", self._on_ld_launch_all, "outline-success"),
+                    ])
                     for inst in ld_instances:
-                        row = tk.Frame(self.inst_rows_frame, bg=CARD)
-                        row.pack(fill="x", pady=1)
-
-                        checked = inst['name'] in self._auto_launch_instances
-                        var = tk.BooleanVar(value=checked)
-                        cb = tk.Checkbutton(row, variable=var, bg=CARD,
-                                            activebackground=CARD, selectcolor=CARD, width=4,
-                                            command=self._save_auto_launch_instances)
-                        cb.pack(side="left")
-                        self._inst_vars.append((var, inst))
-
                         summary = get_instance_summary(inst['settings'])
                         root_mark = "Y" if summary['root'] else "N"
-                        set_text = f"{summary['cpu']}核 {summary['memory']}M Root:{root_mark}"
-
                         display_name = inst['name']
                         if summary['name']:
                             display_name = f"{inst['name']} ({summary['name']})"
-                        tk.Label(row, text=display_name, font=("Microsoft YaHei", 9, "bold"),
-                                 bg=CARD, fg=TEXT, width=18, anchor="w").pack(side="left")
-                        tk.Label(row, text=set_text, font=("Consolas", 9),
-                                 bg=CARD, fg=TEXT_SUB, width=30, anchor="w").pack(side="left")
-
-                        status = "运行中" if inst['running'] else "已停止"
-                        color = GREEN if inst['running'] else TEXT_LIGHT
-                        tk.Label(row, text=status, font=("Microsoft YaHei", 9),
-                                 bg=CARD, fg=color, width=6, anchor="w").pack(side="left")
-
-                        # 单个启动/关闭按钮
                         inst_name = inst['name']
-                        RoundedButton(row, text="▶", command=lambda n=inst_name: self._on_ld_launch_one(n),
-                                      bg=GREEN, fg="white", font=("Consolas", 8, "bold"),
-                                      padx=4, pady=0).pack(side="right", padx=(1, 0))
-                        RoundedButton(row, text="■", command=lambda n=inst_name: self._on_ld_stop_one(n),
-                                      bg=RED, fg="white", font=("Consolas", 8, "bold"),
-                                      padx=4, pady=0).pack(side="right", padx=(1, 0))
+                        _row(
+                            self.inst_rows_frame, display_name,
+                            f"{summary['cpu']}核 {summary['memory']}M Root:{root_mark}",
+                            inst['running'],
+                            lambda n=inst_name: self._on_ld_launch_one(n),
+                            lambda n=inst_name: self._on_ld_stop_one(n),
+                            inst,
+                        )
 
                 # >>> MuMu 实例 <<<
                 if mumu_instances:
-                    # 分隔
-                    tk.Frame(self.inst_rows_frame, bg=BORDER, height=1).pack(fill="x", pady=(4, 2))
-                    # 子标题
-                    mm_hdr = tk.Frame(self.inst_rows_frame, bg=BG_LIGHT)
-                    mm_hdr.pack(fill="x", pady=(0, 2))
-                    tk.Label(mm_hdr, text="  MuMu 模拟器", font=self.f_small,
-                             bg=BG_LIGHT, fg=ACCENT).pack(side="left")
-                    # 操作按钮
-                    RoundedButton(mm_hdr, text="启动全部", command=self._on_mumu_launch_all,
-                                  bg=GREEN, fg="white", font=self.f_small, padx=6, pady=1).pack(side="right", padx=(0, 4))
-                    RoundedButton(mm_hdr, text="关闭全部", command=self._on_mumu_shutdown_all,
-                                  bg=RED, fg="white", font=self.f_small, padx=6, pady=1).pack(side="right", padx=(0, 4))
-
-                    # 诊断按钮
-                    RoundedButton(mm_hdr, text="诊断", command=self._mumu_diagnose,
-                                  bg=ORANGE_LIGHT, fg="white", font=("Microsoft YaHei", 8),
-                                  padx=4, pady=0).pack(side="left", padx=(2, 0))
-
+                    _vendor_header("MuMu 模拟器", ACCENT, [
+                        ("关闭全部", self._on_mumu_shutdown_all, "outline-danger"),
+                        ("启动全部", self._on_mumu_launch_all, "outline-success"),
+                        ("诊断", self._mumu_diagnose, "outline"),
+                    ])
                     for inst in mumu_instances:
-                        row = tk.Frame(self.inst_rows_frame, bg=CARD)
-                        row.pack(fill="x", pady=1)
-
                         idx = inst['index']
-                        name = inst['name']
-                        running = inst['running']
-
-                        display_name = f"MuMu-{idx} {name}"
-
-                        # 实例信息
-                        cpu = inst.get('cpu', '?')
-                        mem = inst.get('memory', '?')
-                        root = inst.get('root', False)
-                        root_mark = "Y" if root else "N"
-                        try:
-                            mem_int = int(float(mem))
-                            mem_str = f"{mem_int}M"
-                        except (ValueError, TypeError):
-                            mem_str = f"{mem}M"
-                        info_text = f"{cpu}核 {mem_str} Root:{root_mark}"
-
-                        var = tk.BooleanVar(value=inst['name'] in self._auto_launch_instances)
-                        cb = tk.Checkbutton(row, variable=var, bg=CARD,
-                                            activebackground=CARD, selectcolor=CARD, width=4,
-                                            command=self._save_auto_launch_instances)
-                        cb.pack(side="left")
-                        self._inst_vars.append((var, inst))
-
-                        tk.Label(row, text=display_name, font=("Microsoft YaHei", 9, "bold"),
-                                 bg=CARD, fg=TEXT, width=18, anchor="w").pack(side="left")
-                        tk.Label(row, text=info_text, font=("Consolas", 9),
-                                 bg=CARD, fg=TEXT_SUB, width=22, anchor="w").pack(side="left")
-
-                        status = "运行中" if running else "已停止"
-                        color = GREEN if running else TEXT_LIGHT
-                        tk.Label(row, text=status, font=("Microsoft YaHei", 9),
-                                 bg=CARD, fg=color, width=6, anchor="w").pack(side="left")
-
-                        # 单个启动/关闭按钮
-                        RoundedButton(row, text="▶", command=lambda i=idx: self._on_mumu_launch_one(i),
-                                      bg=GREEN, fg="white", font=("Consolas", 8, "bold"),
-                                      padx=4, pady=0).pack(side="right", padx=(1, 0))
-                        RoundedButton(row, text="■", command=lambda i=idx: self._on_mumu_shutdown_one(i),
-                                      bg=RED, fg="white", font=("Consolas", 8, "bold"),
-                                      padx=4, pady=0).pack(side="right", padx=(1, 0))
-
-                # 更新路径显示 — 状态信息直接看实例列表，不额外显示
-                pass
+                        _row(
+                            self.inst_rows_frame, f"MuMu-{idx} {inst['name']}",
+                            f"{inst.get('cpu', '?')}核 "
+                            f"{_format_mumu_memory(inst.get('memory', '?'))} "
+                            f"Root:{'Y' if inst.get('root') else 'N'}",
+                            inst['running'],
+                            lambda i=idx: self._on_mumu_launch_one(i),
+                            lambda i=idx: self._on_mumu_shutdown_one(i),
+                            inst,
+                        )
 
             self.inst_rows_frame.pack(fill="x")
 
@@ -3505,7 +3712,7 @@ class EmulatorShutdownApp:
             return
 
         try:
-            interval = int(self.launch_interval_var.get())
+            interval = self._read_launch_interval()
         except ValueError:
             interval = 5
 
@@ -3616,18 +3823,15 @@ class EmulatorShutdownApp:
         is_mumu = ('settings' not in inst or not inst.get('settings')
                    or 'config_path' not in inst or not inst.get('config_path'))
         if is_mumu:
-            # 定位实例的 configs 目录
+            # 定位实例的 configs 目录（实例目录名带引擎版本，按实例号查，不拼死名字）
             cfg_dir = None
             if self._mumu_path:
-                mgr_dir = os.path.dirname(self._mumu_path)
-                install_dir = os.path.dirname(mgr_dir)
-                ud = os.path.expanduser("~\\Documents")
-                for d in [os.path.join(install_dir, "vms"),
-                          os.path.join(ud, "MuMu12", "vms"),
-                          os.path.join(ud, "MuMuPlayer-12.0", "vms")]:
-                    p = os.path.join(d, f"MuMuPlayer-12.0-{inst['index']}", "configs")
-                    if os.path.isdir(p):
-                        cfg_dir = p; break
+                from ld_instance_manager import find_mumu_instance_dir
+                inst_dir = find_mumu_instance_dir(inst['index'], self._mumu_path)
+                if inst_dir:
+                    candidate = os.path.join(inst_dir, "configs")
+                    if os.path.isdir(candidate):
+                        cfg_dir = candidate
             if not cfg_dir:
                 messagebox.showinfo("提示", "找不到 MuMu 实例配置目录")
                 return
@@ -3699,10 +3903,10 @@ class EmulatorShutdownApp:
             w_var = tk.StringVar(value=res_w)
             h_var = tk.StringVar(value=res_h)
             tk.Entry(res_frame, textvariable=w_var, width=6, font=("Consolas", 10),
-                     bg=BG_LIGHT, fg=TEXT, relief="flat").pack(side="left")
+                     bg=INPUT_BG, fg=TEXT, relief="solid", bd=1).pack(side="left")
             tk.Label(res_frame, text="x", bg=BG, fg=TEXT).pack(side="left", padx=2)
             tk.Entry(res_frame, textvariable=h_var, width=6, font=("Consolas", 10),
-                     bg=BG_LIGHT, fg=TEXT, relief="flat").pack(side="left")
+                     bg=INPUT_BG, fg=TEXT, relief="solid", bd=1).pack(side="left")
             fields['resolution'] = (w_var, h_var)
 
             # DPI
@@ -3710,7 +3914,7 @@ class EmulatorShutdownApp:
                      bg=BG, fg=TEXT, width=10, anchor="w").grid(row=1, column=0, pady=4, sticky="w")
             dpi_var = tk.StringVar(value=res_dpi)
             tk.Entry(form, textvariable=dpi_var, width=10, font=("Consolas", 10),
-                     bg=BG_LIGHT, fg=TEXT, relief="flat").grid(
+                     bg=INPUT_BG, fg=TEXT, relief="solid", bd=1).grid(
                 row=1, column=1, pady=4, sticky="w")
             fields['dpi'] = dpi_var
 
@@ -3720,7 +3924,7 @@ class EmulatorShutdownApp:
                      bg=BG, fg=TEXT, width=10, anchor="w").grid(row=row, column=0, pady=4, sticky="w")
             cpu_var = tk.StringVar(value=cpu_val)
             tk.Spinbox(form, from_=1, to=16, textvariable=cpu_var, width=8,
-                       font=("Consolas", 10), bg=BG_LIGHT, fg=TEXT).grid(row=row, column=1, pady=4, sticky="w")
+                       font=("Consolas", 10), bg=INPUT_BG, fg=TEXT).grid(row=row, column=1, pady=4, sticky="w")
             fields['cpu'] = cpu_var
 
             # 内存：vm_config.json 存的是 GB（如 "6.000000"），显示为 MB
@@ -3729,7 +3933,7 @@ class EmulatorShutdownApp:
                      bg=BG, fg=TEXT, width=10, anchor="w").grid(row=row, column=0, pady=4, sticky="w")
             mem_var = tk.StringVar(value=str(mem_mb))
             tk.Spinbox(form, from_=256, to=16384, increment=256, textvariable=mem_var, width=8,
-                       font=("Consolas", 10), bg=BG_LIGHT, fg=TEXT).grid(row=row, column=1, pady=4, sticky="w")
+                       font=("Consolas", 10), bg=INPUT_BG, fg=TEXT).grid(row=row, column=1, pady=4, sticky="w")
             fields['memory'] = mem_var
 
             # Root
@@ -3757,7 +3961,7 @@ class EmulatorShutdownApp:
                      bg=BG, fg=TEXT, width=10, anchor="w").grid(row=row, column=0, pady=4, sticky="w")
             name_var = tk.StringVar(value=dev_name)
             tk.Entry(form, textvariable=name_var, width=20, font=("Consolas", 10),
-                     bg=BG_LIGHT, fg=TEXT, relief="flat").grid(
+                     bg=INPUT_BG, fg=TEXT, relief="solid", bd=1).grid(
                 row=row, column=1, pady=4, sticky="w")
             fields['dev_name'] = name_var
 
@@ -3855,10 +4059,10 @@ class EmulatorShutdownApp:
         w_var = tk.StringVar(value=str(w_val))
         h_var = tk.StringVar(value=str(h_val))
         tk.Entry(res_frame, textvariable=w_var, width=6, font=("Consolas", 10),
-                 bg=BG_LIGHT, fg=TEXT, relief="flat").pack(side="left")
+                 bg=INPUT_BG, fg=TEXT, relief="solid", bd=1).pack(side="left")
         tk.Label(res_frame, text="x", bg=BG, fg=TEXT).pack(side="left", padx=2)
         tk.Entry(res_frame, textvariable=h_var, width=6, font=("Consolas", 10),
-                 bg=BG_LIGHT, fg=TEXT, relief="flat").pack(side="left")
+                 bg=INPUT_BG, fg=TEXT, relief="solid", bd=1).pack(side="left")
         fields['resolution'] = (w_var, h_var)
 
         # DPI
@@ -3866,7 +4070,7 @@ class EmulatorShutdownApp:
                  bg=BG, fg=TEXT, width=10, anchor="w").grid(row=1, column=0, pady=4, sticky="w")
         dpi_var = tk.StringVar(value=str(settings.get('advancedSettings.resolutionDpi', 240)))
         tk.Entry(form, textvariable=dpi_var, width=10, font=("Consolas", 10),
-                 bg=BG_LIGHT, fg=TEXT, relief="flat").grid(
+                 bg=INPUT_BG, fg=TEXT, relief="solid", bd=1).grid(
             row=1, column=1, pady=4, sticky="w")
         fields['dpi'] = dpi_var
 
@@ -3875,7 +4079,7 @@ class EmulatorShutdownApp:
                  bg=BG, fg=TEXT, width=10, anchor="w").grid(row=2, column=0, pady=4, sticky="w")
         cpu_var = tk.StringVar(value=str(summary['cpu']))
         tk.Spinbox(form, from_=1, to=8, textvariable=cpu_var, width=8,
-                   font=("Consolas", 10), bg=BG_LIGHT, fg=TEXT).grid(row=2, column=1, pady=4, sticky="w")
+                   font=("Consolas", 10), bg=INPUT_BG, fg=TEXT).grid(row=2, column=1, pady=4, sticky="w")
         fields['cpu'] = cpu_var
 
         # 内存
@@ -3883,7 +4087,7 @@ class EmulatorShutdownApp:
                  bg=BG, fg=TEXT, width=10, anchor="w").grid(row=3, column=0, pady=4, sticky="w")
         mem_var = tk.StringVar(value=str(summary['memory']))
         tk.Spinbox(form, from_=256, to=8192, increment=256, textvariable=mem_var, width=8,
-                   font=("Consolas", 10), bg=BG_LIGHT, fg=TEXT).grid(row=3, column=1, pady=4, sticky="w")
+                   font=("Consolas", 10), bg=INPUT_BG, fg=TEXT).grid(row=3, column=1, pady=4, sticky="w")
         fields['memory'] = mem_var
 
         # Root
@@ -3916,7 +4120,7 @@ class EmulatorShutdownApp:
                  bg=BG, fg=TEXT, width=10, anchor="w").grid(row=7, column=0, pady=4, sticky="w")
         name_var = tk.StringVar(value=summary['name'])
         tk.Entry(form, textvariable=name_var, width=20, font=("Consolas", 10),
-                 bg=BG_LIGHT, fg=TEXT, relief="flat").grid(
+                 bg=INPUT_BG, fg=TEXT, relief="solid", bd=1).grid(
             row=7, column=1, pady=4, sticky="w")
         fields['dev_name'] = name_var
 
@@ -3960,33 +4164,54 @@ class EmulatorShutdownApp:
                       padx=16).pack(side="left")
 
     def _save_snapshot(self):
-        """保存配置快照"""
-        try:
-            vms_cfg = self._ld_paths.get("vms_config_dir")
-            mp_cfg = None
-            mp = self._ld_paths.get("multiplayer_path")
-            if not vms_cfg or not mp:
-                from ld_instance_manager import auto_detect_paths
-                detected = auto_detect_paths()
-                if not vms_cfg and detected.get("vms_config_dir"):
-                    vms_cfg = detected["vms_config_dir"]
-                if not mp and detected.get("multiplayer_path"):
-                    mp = detected["multiplayer_path"]
-                if not self._mumu_path and detected.get("mumu_manager_path"):
-                    self._mumu_path = detected["mumu_manager_path"]
-            if mp:
-                mp_cfg = os.path.join(mp, "vms", "config")
+        """保存配置快照。
 
-            snap_dir, msg = save_snapshot(vms_cfg, mp_cfg, SNAPSHOT_DIR, mumu_vms_dir=self._get_mumu_vms_dir())
-            if snap_dir:
-                _log_info(f"保存快照成功: {msg}")
-                self._toast("保存成功", msg)
-            else:
-                _log_error(f"保存快照失败: vms_cfg={vms_cfg} mp_cfg={mp_cfg} msg={msg}")
-                self._toast("保存失败", msg, 4000)
-        except Exception as e:
-            _log_error(f"保存快照异常: {e}")
-            messagebox.showerror("保存失败", f"保存快照时发生异常:\n{e}")
+        路径探测（可能全盘遍历 + PowerShell）和文件拷贝都很慢，
+        旧实现整段跑在主线程，点击后界面直接僵死，现全部移入后台线程。
+        """
+        if getattr(self, '_snapshot_busy', False):
+            return
+        self._snapshot_busy = True
+        self._toast("保存快照", "正在保存，请稍候…", 2000)
+
+        ld_paths_snap = dict(self._ld_paths) if self._ld_paths else {}
+        mumu_path_snap = self._mumu_path
+        mumu_vms_snap = self._get_mumu_vms_dir()
+
+        def _work():
+            try:
+                vms_cfg = ld_paths_snap.get("vms_config_dir")
+                mp = ld_paths_snap.get("multiplayer_path")
+                mumu_path = mumu_path_snap
+                # 路径不全时自动探测（不依赖配置文件，跨电脑可用）
+                if not vms_cfg or not mp or not mumu_path:
+                    from ld_instance_manager import auto_detect_paths
+                    detected = auto_detect_paths()
+                    if not vms_cfg and detected.get("vms_config_dir"):
+                        vms_cfg = detected["vms_config_dir"]
+                    if not mp and detected.get("multiplayer_path"):
+                        mp = detected["multiplayer_path"]
+                    if not mumu_path and detected.get("mumu_manager_path"):
+                        mumu_path = detected["mumu_manager_path"]
+                        self.root.after(0, lambda p=mumu_path: self._set_mumu_path(p))
+                mp_cfg = str(_Path(mp) / "vms" / "config") if mp else None
+
+                snap_dir, msg = save_snapshot(vms_cfg, mp_cfg, SNAPSHOT_DIR,
+                                              mumu_vms_dir=mumu_vms_snap)
+                if snap_dir:
+                    _log_info(f"保存快照成功: {msg}")
+                    self.root.after(0, lambda m=msg: self._toast("保存成功", m))
+                else:
+                    _log_error(f"保存快照失败: vms_cfg={vms_cfg} mp_cfg={mp_cfg} msg={msg}")
+                    self.root.after(0, lambda m=msg: self._toast("保存失败", m, 4000))
+            except Exception as e:
+                _log_error(f"保存快照异常: {e}")
+                self.root.after(0, lambda m=str(e): messagebox.showerror(
+                    "保存失败", f"保存快照时发生异常:\n{m}"))
+            finally:
+                self._snapshot_busy = False
+
+        threading.Thread(target=_work, daemon=True).start()
 
     def _restore_snapshot(self):
         """恢复配置快照"""
@@ -4015,33 +4240,49 @@ class EmulatorShutdownApp:
             listbox.insert(tk.END, f"  {snap['name']}  ({snap['instance_count']}个实例)")
 
         def _do_restore():
-            try:
-                sel = listbox.curselection()
-                if not sel:
-                    messagebox.showinfo("提示", "请选一个快照")
-                    return
-                snap = snapshots[sel[0]]
+            sel = listbox.curselection()
+            if not sel:
+                messagebox.showinfo("提示", "请选一个快照")
+                return
+            snap = snapshots[sel[0]]
+            if getattr(self, '_snapshot_busy', False):
+                return
+            self._snapshot_busy = True
 
-                # 路径自动检测（不依赖配置文件，跨电脑可用）
-                vms_cfg = self._ld_paths.get("vms_config_dir")
-                mp = self._ld_paths.get("multiplayer_path")
-                if not vms_cfg or not mp:
-                    from ld_instance_manager import auto_detect_paths
-                    detected = auto_detect_paths()
-                    if not vms_cfg and detected.get("vms_config_dir"):
-                        vms_cfg = detected["vms_config_dir"]
-                    if not mp and detected.get("multiplayer_path"):
-                        mp = detected["multiplayer_path"]
-                mp_cfg = os.path.join(mp, "vms", "config") if mp else None
+            ld_paths_snap = dict(self._ld_paths) if self._ld_paths else {}
+            mumu_vms_snap = self._get_mumu_vms_dir()
 
-                count, msg = restore_snapshot(snap['path'], vms_cfg, mp_cfg, mumu_vms_dir=self._get_mumu_vms_dir())
-                _log_info(f"恢复快照: {msg}（快照={snap['name']}）")
-                messagebox.showinfo("恢复完成", msg)
-                win.destroy()
-                self._scan_and_display_instances()
-            except Exception as e:
-                _log_error(f"恢复快照异常: {e}")
-                messagebox.showerror("恢复失败", f"恢复快照时发生异常:\n{e}")
+            def _work():
+                # 路径探测与文件拷贝都在后台，避免点一下就卡住界面
+                try:
+                    vms_cfg = ld_paths_snap.get("vms_config_dir")
+                    mp = ld_paths_snap.get("multiplayer_path")
+                    if not vms_cfg or not mp:
+                        from ld_instance_manager import auto_detect_paths
+                        detected = auto_detect_paths()
+                        if not vms_cfg and detected.get("vms_config_dir"):
+                            vms_cfg = detected["vms_config_dir"]
+                        if not mp and detected.get("multiplayer_path"):
+                            mp = detected["multiplayer_path"]
+                    mp_cfg = str(_Path(mp) / "vms" / "config") if mp else None
+
+                    count, msg = restore_snapshot(snap['path'], vms_cfg, mp_cfg,
+                                                  mumu_vms_dir=mumu_vms_snap)
+                    _log_info(f"恢复快照: {msg}（快照={snap['name']}）")
+
+                    def _ui():
+                        messagebox.showinfo("恢复完成", msg)
+                        win.destroy()
+                        self._scan_and_display_instances()
+                    self.root.after(0, _ui)
+                except Exception as e:
+                    _log_error(f"恢复快照异常: {e}")
+                    self.root.after(0, lambda m=str(e): messagebox.showerror(
+                        "恢复失败", f"恢复快照时发生异常:\n{m}"))
+                finally:
+                    self._snapshot_busy = False
+
+            threading.Thread(target=_work, daemon=True).start()
 
         RoundedButton(win, text="恢复", command=_do_restore,
                       bg=GREEN, fg="white", font=("Microsoft YaHei", 10, "bold"),
@@ -4281,15 +4522,34 @@ class EmulatorShutdownApp:
                 f"发生了未预期的错误，已记录到日志。\n\n{err_msg}")
 
     def _do_restore_snapshot(self, snap):
-        """从快照恢复配置"""
-        vms_cfg = self._ld_paths.get("vms_config_dir")
-        mp_cfg = None
-        mp = self._ld_paths.get("multiplayer_path")
-        if mp:
-            mp_cfg = os.path.join(mp, "vms", "config")
-        count, msg = restore_snapshot(snap['path'], vms_cfg, mp_cfg, mumu_vms_dir=self._get_mumu_vms_dir())
-        messagebox.showinfo("恢复完成", msg)
-        self._scan_and_display_instances()
+        """从快照恢复配置（文件拷贝在后台线程执行）"""
+        if getattr(self, '_snapshot_busy', False):
+            return
+        self._snapshot_busy = True
+
+        ld_paths_snap = dict(self._ld_paths) if self._ld_paths else {}
+        mumu_vms_snap = self._get_mumu_vms_dir()
+
+        def _work():
+            try:
+                vms_cfg = ld_paths_snap.get("vms_config_dir")
+                mp = ld_paths_snap.get("multiplayer_path")
+                mp_cfg = str(_Path(mp) / "vms" / "config") if mp else None
+                count, msg = restore_snapshot(snap['path'], vms_cfg, mp_cfg,
+                                              mumu_vms_dir=mumu_vms_snap)
+
+                def _ui():
+                    messagebox.showinfo("恢复完成", msg)
+                    self._scan_and_display_instances()
+                self.root.after(0, _ui)
+            except Exception as e:
+                _log_error(f"恢复快照异常: {e}")
+                self.root.after(0, lambda m=str(e): messagebox.showerror(
+                    "恢复失败", f"恢复快照时发生异常:\n{m}"))
+            finally:
+                self._snapshot_busy = False
+
+        threading.Thread(target=_work, daemon=True).start()
 
     def _on_staggered_launch(self):
         """间隔启动选中的实例"""
@@ -4304,7 +4564,7 @@ class EmulatorShutdownApp:
             return
 
         try:
-            interval = int(self.launch_interval_var.get())
+            interval = self._read_launch_interval()
         except ValueError:
             interval = 5
 
@@ -4321,7 +4581,7 @@ class EmulatorShutdownApp:
         threading.Thread(target=_work, daemon=True).start()
 
     def _on_launch_done(self, results):
-        self.launch_btn.set_text("启动")
+        self.launch_btn.set_text("启动选中")
         self.launch_btn.config_bg(GREEN)
         success = sum(1 for _, ok, _ in results if ok)
         total = len(results)
@@ -4437,23 +4697,40 @@ class EmulatorShutdownApp:
             pass
 
     def _refresh_log_display(self):
-        """刷新右侧日志面板（每30秒追加新行）"""
+        """刷新日志面板：只追加新行，且不打断用户正在查看的位置"""
         if not hasattr(self, '_log_text') or not self._log_text.winfo_exists():
             self._log_refresh_id = None
             return
+        snapshot = ""
+        new_count = 0
+        total = getattr(self, '_log_displayed_count', 0)
+        redraw = False
         try:
-            self._log_text.configure(state="normal")
             with _LOG_BUFFER_LOCK:
-                n = len(_LOG_BUFFER)
-                idx = getattr(self, '_log_displayed_count', 0)
-                if n > idx:
-                    self._log_text.insert("end", "".join(_LOG_BUFFER[idx:]))
-                    self._log_displayed_count = n
-            self._log_text.see("end")
-            self._log_text.configure(state="disabled")
+                total = _LOG_TOTAL
+                new_count = total - getattr(self, '_log_displayed_count', 0)
+                if new_count > 0:
+                    buf_len = len(_LOG_BUFFER)
+                    if new_count >= buf_len:
+                        # 首次显示，或缓冲已被裁剪：整块重绘
+                        snapshot = "".join(_LOG_BUFFER)
+                        redraw = True
+                    else:
+                        snapshot = "".join(list(_LOG_BUFFER)[buf_len - new_count:])
+            if new_count > 0:
+                # 仅当视图本来就在底部时才跟随，否则会把正在翻看的用户拽回末尾
+                at_bottom = self._log_text.yview()[1] >= 0.999
+                self._log_text.configure(state="normal")
+                if redraw:
+                    self._log_text.delete("1.0", "end")
+                self._log_text.insert("end", snapshot)
+                self._log_text.configure(state="disabled")
+                if at_bottom or redraw:
+                    self._log_text.see("end")
+                self._log_displayed_count = total
         except Exception as _e:
-            pass
-        # 每 10 秒写入一次文件，避免崩溃丢日志
+            _log_error("刷新日志面板失败", _e)
+        # 每 10 个 tick（约 50 秒）落盘一次，避免崩溃丢日志
         self._log_flush_counter = getattr(self, '_log_flush_counter', 0) + 1
         if self._log_flush_counter >= 10:
             self._log_flush_counter = 0
@@ -4472,7 +4749,7 @@ class EmulatorShutdownApp:
                 if not self._destroyed:
                     self.root.after(0, lambda: self._toast(
                         "启动结果" if result["success"] else "启动失败", result["message"]))
-                    self.root.after(500, self._scan_and_display_instances)
+                    self._schedule_rescan(500)
             except Exception as _e:
                 _log_error(f"MuMu 启动单个实例异常: idx={index} {_e}")
                 try:
@@ -4488,7 +4765,7 @@ class EmulatorShutdownApp:
                 ok, msg = shutdown_mumu_instance(self._mumu_path, index)
                 self.root.after(0, lambda succ=ok, m=msg: self._toast(
                     "关闭结果" if succ else "关闭失败", m, 4000))
-                self.root.after(500, self._scan_and_display_instances)
+                self._schedule_rescan(500)
             except Exception as _e:
                 _log_error(f"MuMu 关闭单个实例异常: idx={index} {_e}")
                 try:
@@ -4523,14 +4800,14 @@ class EmulatorShutdownApp:
                     t.start()
                     threads.append(t)
                     try:
-                        delay = int(self.launch_interval_var.get())
+                        delay = self._read_launch_interval()
                     except (ValueError, TypeError):
                         delay = 5
                     time.sleep(delay)
                 for t in threads:
                     t.join(timeout=600)
                 self.root.after(0, lambda: self._toast("启动完成", f"成功 {success[0]}/{total}"))
-                self.root.after(500, self._scan_and_display_instances)
+                self._schedule_rescan(500)
             except Exception as _e:
                 _log_error(f"MuMu 批量启动 worker 异常: {_e}")
                 try:
@@ -4557,7 +4834,7 @@ class EmulatorShutdownApp:
                         _log_error(f"MuMu 批量关闭单实例异常: idx={inst.get('index')} {_e_one}")
                 self.root.after(0, lambda: self._toast(
                     "关闭完成", f"成功 {success}/{total}", 4000))
-                self.root.after(500, self._scan_and_display_instances)
+                self._schedule_rescan(500)
             except Exception as _e:
                 _log_error(f"MuMu 批量关闭 worker 异常: {_e}")
                 try:
@@ -4587,7 +4864,7 @@ class EmulatorShutdownApp:
                     t.start()
                     threads.append(t)
                     try:
-                        delay = int(self.launch_interval_var.get())
+                        delay = self._read_launch_interval()
                     except (ValueError, TypeError):
                         delay = 5
                     time.sleep(delay)  # 在后台线程 sleep，不阻塞 UI
@@ -4595,7 +4872,7 @@ class EmulatorShutdownApp:
                     t.join(timeout=600)
                 self.root.after(0, lambda: self._toast(
                     "启动完成", f"成功 {success[0]}/{total}", 4000))
-                self.root.after(500, self._scan_and_display_instances)
+                self._schedule_rescan(500)
             except Exception as _e:
                 _log_error(f"LD 批量启动 worker 异常: {_e}")
                 try:
@@ -4631,7 +4908,7 @@ class EmulatorShutdownApp:
                 pass
             time.sleep(5)
             self.root.after(0, lambda: self._toast("关闭完成", "已发送关闭指令", 4000))
-            self.root.after(500, self._scan_and_display_instances)
+            self._schedule_rescan(500)
         threading.Thread(target=_work, daemon=True).start()
 
     # ---------- LDPlayer 单实例控制 ----------
@@ -4646,7 +4923,7 @@ class EmulatorShutdownApp:
             ok, msg = launch_instance(dnconsole, inst_name)
             self.root.after(0, lambda succ=ok, m=msg: self._toast(
                 "启动结果" if succ else "启动失败", m, 4000))
-            self.root.after(500, self._scan_and_display_instances)
+            self._schedule_rescan(500)
         threading.Thread(target=_work, daemon=True).start()
 
     def _on_ld_stop_one(self, inst_name):
@@ -4675,7 +4952,7 @@ class EmulatorShutdownApp:
                 msg = f"关闭异常: {e}"
             self.root.after(0, lambda succ=ok, m=msg: self._toast(
                 "关闭结果" if succ else "关闭失败", m, 4000))
-            self.root.after(500, self._scan_and_display_instances)
+            self._schedule_rescan(500)
         threading.Thread(target=_work, daemon=True).start()
 
     # ---------- 窗口关闭 ----------
@@ -4709,6 +4986,16 @@ class EmulatorShutdownApp:
             except Exception as _e:
                 pass
             self._log_refresh_id = None
+        if self._rescan_timer_id:
+            try: self.root.after_cancel(self._rescan_timer_id)
+            except Exception as _e:
+                pass
+            self._rescan_timer_id = None
+        if self._toast_timer:
+            try: self.root.after_cancel(self._toast_timer)
+            except Exception as _e:
+                pass
+            self._toast_timer = None
         _flush_log()
         self.root.destroy()
 
@@ -4772,7 +5059,7 @@ class EmulatorShutdownApp:
 
     def _on_env_scan(self):
         """一键检测 — 在后台线程执行"""
-        self.env_scan_btn.set_text("检测中...")
+        self.env_scan_btn.set_text("检测中…")
         self.env_scan_btn.config_bg(TEXT_LIGHT)
         self.env_status_var.set("正在检测系统环境...")
         self.env_fix_btn.pack_forget()
@@ -4784,14 +5071,14 @@ class EmulatorShutdownApp:
             except Exception as e:
                 err_msg = f"检测失败: {str(e)}"
                 self.root.after(0, lambda m=err_msg: self.env_status_var.set(m))
-                self.root.after(0, lambda: self.env_scan_btn.set_text("一键检测"))
+                self.root.after(0, lambda: self.env_scan_btn.set_text("开始检测"))
                 self.root.after(0, lambda: self.env_scan_btn.config_bg(PRIMARY))
 
         threading.Thread(target=_work, daemon=True).start()
 
     def _update_env_display(self, report):
         """更新环境检测 UI"""
-        self.env_scan_btn.set_text("一键检测")
+        self.env_scan_btn.set_text("开始检测")
         self.env_scan_btn.config_bg(PRIMARY)
 
         features = report.get("features", [])
@@ -4997,11 +5284,10 @@ def main():
         root.mainloop()
     except Exception:
         try:
-            _log_info("程序异常崩溃")
             tb = _traceback.format_exc()
-            _LOG_BUFFER.append(f"\n{tb}\n")
+            _log_append(f"\n{tb}\n")
             _flush_log()
-        except Exception as _e:
+        except Exception:
             pass
         raise
 
