@@ -72,15 +72,28 @@ Two more `cmd` traps that bit us here:
 
 `关闭VBS.bat` saves the pre-change DeviceGuard/LsaCfgFlags/hypervisorlaunchtype values to `VBS状态备份/` next to the script and restores from that backup, so "恢复" reproduces the original state instead of imposing new values.
 
+## Power commands (关机 / 重启)
+
+`_force_shutdown_windows` is the only place that may shut the machine down. Two rules learned the hard way:
+
+- **Never cancel the shutdown because closing emulators failed.** `graceful_kill_async` wraps the whole close sequence in one `try`, so an exception there used to jump straight to `except` and call `on_done` — silently skipping `if do_shutdown: _do_shutdown_countdown(...)`. The point of a scheduled shutdown is that the machine powers off; the `except` path must still attempt it (it does now). Keep it that way if you restructure that function.
+- **Report the truth.** `_force_shutdown_windows` now checks each method's return code / API result and returns whether *any* method was accepted. Do not reintroduce an unconditional `return True`; it makes the UI claim "关机命令已执行" when nothing happened. It still tries all four methods even after one succeeds (redundancy was the original intent).
+
+`do_shutdown` / `should_restart` come from the `关闭后关机` and `改为重启` checkboxes (persisted as `shutdown_always` / `restart_always`). **`should_restart` has no effect unless `do_shutdown` is also true.** The 测试 button honours those checkboxes and says so in its toast, because a user with `关闭后关机` unchecked will otherwise conclude the test is broken.
+
+Also note the timing expectation: clicking 测试 waits 5 s, then *starts* the graceful-close sequence (which can legitimately take ~1–3 minutes of polling with `GRACEFUL_TIMEOUT` / `GRACEFUL_TIMEOUT_2` / `ADB_SHUTDOWN_WAIT` / `POST_FORCE_WAIT`), and only then runs a further `SHUTDOWN_CANCEL_WAIT` countdown before the power call. "5 秒后关机" was never what the code did.
+
 ## Tests
 
 - `_ui_smoke.py` — headless structural test of the GUI (wheel math, log flushing, widget contracts, tab switching, instance list, dialogs, toast reuse, the real `_on_close` path). Stubs `_lazy_init` so it never probes for emulators or restores snapshots, and points the log at a temp file.
 - `_battest.py` — extracts the backup/restore subroutines out of `关闭VBS.bat` verbatim and exercises them against a scratch `HKCU` key. Never touches DeviceGuard or the real BCD.
+- `_shutdown_flow_test.py` — verifies the shutdown **control flow** with `_force_shutdown_windows`, `subprocess`, `user32`, `advapi32` and `_do_shutdown_countdown` all replaced by recorders. It cannot power off the machine; run it freely. Pass a path to test a different revision, e.g. `_shutdown_flow_test.py _old_version.pyw`, which is how the "exception cancels the shutdown" regression was confirmed.
 
 ```powershell
 .venv\Scripts\python.exe -m py_compile 模拟器管理工具.pyw ld_instance_manager.py
 .venv\Scripts\python.exe _ui_smoke.py
 .venv\Scripts\python.exe _battest.py
+.venv\Scripts\python.exe _shutdown_flow_test.py
 ```
 
 ## Threading contract

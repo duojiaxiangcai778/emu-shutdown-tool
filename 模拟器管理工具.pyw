@@ -256,7 +256,11 @@ def _enable_shutdown_privilege():
         tp.Luid = luid
         tp.Attributes = SE_PRIVILEGE_ENABLED
 
-        advapi32.AdjustTokenPrivileges(h_token, False, ctypes.byref(tp), 0, None, None)
+        # 之前不看返回值：权限没拿到也当成功，后面 API 失败就完全没有线索
+        if not advapi32.AdjustTokenPrivileges(h_token, False, ctypes.byref(tp), 0, None, None):
+            _log_error(f"启用 SeShutdownPrivilege 失败 (GetLastError={ctypes.get_last_error()})")
+            kernel32.CloseHandle(h_token)
+            return False
         kernel32.CloseHandle(h_token)
         return True
     except Exception:
@@ -266,25 +270,29 @@ def _enable_shutdown_privilege():
 def _force_shutdown_windows(should_restart):
     """
     多级强制关机/重启 — 确保真正关机，不被任何软件拦截，不进入休眠/睡眠
-    
-    尝试顺序：
-      1. shutdown /f（强制关闭应用）
-      2. ExitWindowsEx API（绕过 UI 拦截）
-      3. InitiateShutdown API（最底层，Vista+）
-      4. wmic os call（最后手段）
+
+    会依次尝试所有方法（不因为某一个成功就跳过后面的），最后返回"是否有方法
+    确认成功"。原实现无视各方法的返回码，走到最后无条件 return True，
+    于是四个方法全失败时界面照样显示"关机命令已执行"，用户根本无从判断。
+
+    注意：真关机成功时本进程通常先被系统结束，所以这个返回值只能算尽力判断；
+    但只要所有方法都明确失败，就必须返回 False。
     """
     # 先获取关机特权
     _enable_shutdown_privilege()
 
+    ok = False
+
     # ----- 方法1: shutdown.exe /f -----
     flag = '/r' if should_restart else '/s'
-    # 方法1只是启动关机命令，不保证生效，继续尝试后续方法确保真正关机
     try:
-        subprocess.run(
+        r = subprocess.run(
             ['shutdown', flag, '/t', '0', '/f'],
             capture_output=True, timeout=10,
             creationflags=subprocess.CREATE_NO_WINDOW
         )
+        if r.returncode == 0:
+            ok = True
     except Exception as _e:
         pass
 
@@ -296,10 +304,8 @@ def _force_shutdown_windows(should_restart):
             flags = EWX_REBOOT | EWX_FORCE
         else:
             flags = EWX_SHUTDOWN | EWX_FORCE | EWX_POWEROFF
-        result = user32.ExitWindowsEx(flags, 0)
-        if result:
-            time.sleep(3)
-            return True
+        if user32.ExitWindowsEx(flags, 0):
+            ok = True
     except Exception as _e:
         pass
 
@@ -310,10 +316,8 @@ def _force_shutdown_windows(should_restart):
             dw_flags = SHUTDOWN_FORCE_OTHERS | SHUTDOWN_FORCE_SELF | SHUTDOWN_RESTART
         else:
             dw_flags = SHUTDOWN_FORCE_OTHERS | SHUTDOWN_FORCE_SELF | SHUTDOWN_POWEROFF
-        result = advapi32.InitiateShutdownW(None, None, 0, dw_flags, 0)
-        if result:
-            time.sleep(3)
-            return True
+        if advapi32.InitiateShutdownW(None, None, 0, dw_flags, 0):
+            ok = True
     except Exception as _e:
         pass
 
@@ -321,23 +325,26 @@ def _force_shutdown_windows(should_restart):
     try:
         if should_restart:
             # wmic os call reboot 无效，回退到 shutdown /r
-            subprocess.run(
+            r = subprocess.run(
                 ['shutdown', '/r', '/t', '0', '/f'],
                 capture_output=True, timeout=15,
                 creationflags=subprocess.CREATE_NO_WINDOW
             )
         else:
-            subprocess.run(
+            r = subprocess.run(
                 ['wmic', 'os', 'where', 'Primary=True', 'call', 'Shutdown'],
                 capture_output=True, timeout=15,
                 creationflags=subprocess.CREATE_NO_WINDOW
             )
-        time.sleep(3)
-        return True
+        if r.returncode == 0:
+            ok = True
     except Exception as _e:
         pass
 
-    return False
+    if ok:
+        # 命令已被接受，给系统一点时间真正开始关机流程
+        time.sleep(3)
+    return ok
 
 
 def get_process_windows(pid):
@@ -1047,6 +1054,17 @@ def graceful_kill_async(on_done, on_status=None, on_progress=None,
 
         except Exception as e:
             _status(f"出错：{str(e)}")
+            _log_error(f"gka: 关闭阶段异常: {e}")
+            # 关闭阶段出错也必须继续执行关机/重启：定时关机的目的就是到点断电，
+            # 不能因为某个实例关不掉，就让机器整晚开着。
+            # 原实现这里直接去调 on_done，等于静默取消了关机。
+            if do_shutdown and not shutdown_executed:
+                _log_info("gka: 关闭阶段出错，仍继续执行关机路径")
+                try:
+                    _do_shutdown_countdown(should_restart, _status, _progress, TOTAL, start_ts)
+                    shutdown_executed = True
+                except Exception as _e2:
+                    _log_error(f"gka: 异常路径下关机仍失败: {_e2}")
             try:
                 on_done(0, 0, 1, [str(e)], backup_msg, shutdown_executed)
             except Exception as _e:
@@ -1076,19 +1094,23 @@ def _cleanup_old_backups(backup_root, keep_count=BACKUP_KEEP_COUNT):
 
 def _do_shutdown_countdown(should_restart, _status, _progress, TOTAL, start_ts):
     """关机倒计时并执行 — 使用多级强制关机确保不被拦截"""
+    action = '重启' if should_restart else '关机'
+    _log_info(f"关机倒计时开始：{action}，{SHUTDOWN_CANCEL_WAIT} 秒后执行")
     for i in range(SHUTDOWN_CANCEL_WAIT, 0, -1):
-        _status(f"即将{'重启' if should_restart else '关机'} ({i} 秒后可取消)")
+        _status(f"即将{action} ({i} 秒后可取消)")
         _progress(TOTAL - i + 1, TOTAL)
         time.sleep(1)
-    _status(f"正在{'重启' if should_restart else '关机'}...")
+    _status(f"正在{action}...")
     _progress(TOTAL, TOTAL)
     # 使用多级强制关机
     ok = _force_shutdown_windows(should_restart)
+    _log_info(f"关机方法执行完毕：{action} ok={ok}")
     if ok:
         # 关机命令已发出，等待系统执行
-        _status(f"{'重启' if should_restart else '关机'}命令已执行")
+        _status(f"{action}命令已执行")
     else:
-        _status(f"❌ 所有关机方法均失败，请手动{'重启' if should_restart else '关机'}")
+        _log_error(f"关机失败：四种方法都未成功，请手动{action}")
+        _status(f"❌ 所有关机方法均失败，请手动{action}")
         _progress(0, TOTAL)
 
 
@@ -2487,13 +2509,35 @@ class EmulatorShutdownApp:
 
         # 5秒测试按钮（完全独立，不碰原任务状态）
         def _test_5s():
-            self._toast("测试-关闭任务", "5秒后执行优雅关闭", 3000)
+            # 关机与否完全由「关闭后关机 / 改为重启」两个勾选决定。
+            # 这里必须把当前状态说清楚：以前只说"5秒后执行优雅关闭"，
+            # 用户没勾"关闭后关机"时会以为测试坏了，其实是本来就不会关机。
+            want_restart = bool(self.restart_var.get())
+            want_shutdown = bool(self.shutdown_var.get())
+            if want_restart and want_shutdown:
+                tip = "5 秒后开始关闭模拟器；全部关闭后再重启（重启前有 5 秒可取消）"
+            elif want_shutdown:
+                tip = "5 秒后开始关闭模拟器；全部关闭后再关机（关机前有 5 秒可取消）"
+            elif want_restart:
+                tip = "5 秒后只关闭模拟器，不会重启 —— 「关闭后关机」没勾上"
+            else:
+                tip = "5 秒后只关闭模拟器，不会关机 —— 未勾选「关闭后关机」"
+            self._toast("测试-关闭任务", tip, 6000)
+
+            def _done(c, s, fc, fn, _backup, se):
+                if se:
+                    tail = "已执行重启" if want_restart else "已执行关机"
+                elif want_shutdown or want_restart:
+                    tail = "关机/重启未执行"
+                else:
+                    tail = "未勾选「关闭后关机」，未执行关机"
+                self._toast("测试完成", f"进程: {s}/{c} {tail}", 7000)
+
             self.root.after(5000, lambda: graceful_kill_async(
-                on_done=lambda c, s, fc, fn, _, se:
-                    self._toast("测试完成", f"进程: {s}/{c} {'关机执行' if se else '未关机'}", 5000),
+                on_done=_done,
                 do_backup=False,
-                do_shutdown=self.shutdown_var.get(),
-                should_restart=self.restart_var.get(),
+                do_shutdown=want_shutdown,
+                should_restart=want_restart,
                 mumu_vms_dir=self._get_mumu_vms_dir(),
             ))
         RoundedButton(ui["row"], text="测试", command=_test_5s,

@@ -34,6 +34,9 @@ instance_config.json
 # The root executable is intentionally tracked as a release artifact.
 # dist/ remains ignored because it is a reproducible build directory.
 
+# VBS 开关脚本留下的本机状态备份
+VBS状态备份/
+
 # Snapshot examples (user data)
 快照/
 
