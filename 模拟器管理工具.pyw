@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-模拟器管理工具 v4.3
+模拟器管理工具 v4.3.1
 - 保留全部原有功能：定时任务、模拟器检测、一键关闭
 - 新增优化：优雅关闭（WM_CLOSE → 超时 → 强制）、自动关机、配置备份
 - 新增：雷电模拟器实例管理（自动探测路径、设置编辑、间隔启动、配置快照）
@@ -120,15 +120,6 @@ def _log_info(msg):
         pass
 
 
-def _log_warn(msg):
-    """记录警告信息（不致命但需关注）"""
-    try:
-        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        _log_append(f"[{ts}] ⚠ {msg}\n")
-    except Exception:
-        pass
-
-
 def _flush_log():
     """把尚未落盘的日志追加写入文件，并控制文件大小。
 
@@ -144,7 +135,7 @@ def _flush_log():
         log_path = _get_log_path()
         # 仅在文件不存在或为空时写入 header
         need_header = (not log_path.is_file()) or log_path.stat().st_size == 0
-        header = f"\n模拟器管理工具 v4.3 运行日志\n{'=' * 50}\n" if need_header else ""
+        header = f"\n模拟器管理工具 v4.3.1 运行日志\n{'=' * 50}\n" if need_header else ""
         with log_path.open("a", encoding="utf-8") as f:
             f.write(header + content)
         # 超过 1MB 时截断，保留最后 500KB
@@ -576,12 +567,15 @@ def _scan_tasklist():
     """使用 tasklist 扫描（WMIC 不可用时的备选方案）"""
     processes = []
     try:
+        # tasklist 输出是系统 GBK：按字节取回再容错解码，
+        # text=True 会在解码线程里炸 UnicodeDecodeError 并让 stdout 变 None
         result = subprocess.run(
             ['tasklist', '/FO', 'CSV', '/NH'],
-            capture_output=True, text=True, timeout=10,
+            capture_output=True, timeout=10,
             creationflags=subprocess.CREATE_NO_WINDOW
         )
-        for line in result.stdout.strip().split('\n'):
+        stdout = (result.stdout or b"").decode("utf-8", errors="replace")
+        for line in stdout.strip().split('\n'):
             if not line.strip():
                 continue
             parts = line.split(',')
@@ -851,8 +845,14 @@ def graceful_kill_async(on_done, on_status=None, on_progress=None,
                 if mumu_mgr:
                     _status("通过 MuMuManager 优雅关闭 MuMu 模拟器...")
                     try:
-                        subprocess.run([mumu_mgr, 'shutdown', '-n', 'all'],
-                                       capture_output=True, text=True, timeout=15,
+                        # 注意语法是 MuMuManager 的 control 子命令；
+                        # 旧代码写的 'shutdown -n all' 是 LdConsole 语法，MuMu 根本不认，
+                        # 导致 MuMu 实例从来没被优雅关闭过，全靠后续阶段强杀
+                        # （强杀正是 MuMu 管理器状态错乱/识别不到实例的诱因）。
+                        subprocess.run([mumu_mgr, 'control', '--vmindex', 'all', 'shutdown'],
+                                       capture_output=True, text=True,
+                                       encoding="utf-8", errors="replace",
+                                       timeout=15,
                                        cwd=os.path.dirname(mumu_mgr),
                                        creationflags=subprocess.CREATE_NO_WINDOW)
                     except Exception as _e:
@@ -1210,20 +1210,6 @@ def _config_dir():
 # ============================================================
 # GUI — RoundedButton（自绘按钮，带悬停效果）
 # ============================================================
-
-def _lighten_color(hex_color, factor=0.15):
-    """将十六进制颜色调亮 factor（0-1），找不到映射时的兜底"""
-    try:
-        r = int(hex_color[1:3], 16)
-        g = int(hex_color[3:5], 16)
-        b = int(hex_color[5:7], 16)
-        r = min(255, int(r + (255 - r) * factor))
-        g = min(255, int(g + (255 - g) * factor))
-        b = min(255, int(b + (255 - b) * factor))
-        return f"#{r:02x}{g:02x}{b:02x}"
-    except Exception:
-        return hex_color
-
 
 def _format_mumu_memory(value):
     """MuMu 的 vm_config 用 GB 记内存（LDPlayer 用 MB），显示时要区分。
@@ -1596,7 +1582,7 @@ def make_scroll_page(parent, bg=BG):
 class EmulatorShutdownApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("模拟器管理工具 v4.3")
+        self.root.title("模拟器管理工具 v4.4.0")
         try:
             ico = _get_icon_path()
             if ico:
@@ -1637,6 +1623,12 @@ class EmulatorShutdownApp:
         # MuMu 相关
         self._mumu_path = None
         self._mumu_instances = []
+        # MuMu 看护：index -> 期望运行(True/False)；校验中的实例看护让路
+        self._mumu_watch = {}
+        self._mumu_watch_verify = set()
+        self._mumu_watch_miss = {}
+        self._mumu_watch_cooldown = {}
+        self._mumu_watch_lock = threading.Lock()
         # 路径搜索锁（防止重复启动全盘搜索）
         self._path_search_running = False
 
@@ -1696,6 +1688,10 @@ class EmulatorShutdownApp:
             cfg = load_tool_config()
             self._log_refresh_id = None
             _log_info(f"配置加载完成：关闭任务 {len(self.shutdown_tasks)} 个，启动任务 {len(self.launch_tasks)} 个")
+
+            # MuMu 看护：把已在运行的实例纳入看护，并启动巡检线程
+            threading.Thread(target=self._mumu_sync_watch_from_running, daemon=True).start()
+            self._start_mumu_watchdog()
 
             # 开机自动恢复最新快照（后台线程，不阻塞主线程）
             # P0-2 修复: 仅当用户明确开启 "启动时自动恢复快照" 且非首次运行，且经确认后，才允许恢复，
@@ -1792,7 +1788,7 @@ class EmulatorShutdownApp:
         top_bar.pack(fill="x")
         tk.Label(top_bar, text="模拟器管理工具", font=self.f_title,
                  bg=CARD_TOP, fg=TEXT).pack(side="left", padx=(18, 0), pady=11)
-        tk.Label(top_bar, text="v4.3", font=self.f_small,
+        tk.Label(top_bar, text="v4.3.1", font=self.f_small,
                  bg=CARD_TOP, fg=TEXT_LIGHT).pack(side="left", padx=(8, 0), pady=11)
         RoundedButton(top_bar, text="最小化", command=self._minimize_to_tray,
                       bg=SLATE, font=self.f_small, padx=10, pady=2
@@ -1947,6 +1943,40 @@ class EmulatorShutdownApp:
                        font=self.f_small, bg=CARD, fg=TEXT_SUB,
                        selectcolor=CARD, activebackground=CARD,
                        activeforeground=TEXT).pack(side="left")
+
+        # 开关：启动校验 + 掉线看护（值镜像到普通 dict，工作线程不能读 Tk 变量）
+        verify_row = tk.Frame(launch_panel, bg=CARD)
+        verify_row.pack(fill="x", pady=(4, 0))
+        self._verify_cache = {"enabled": True, "timeout": 300, "retries": 2, "watchdog": True}
+        self.launch_verify_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(verify_row, text="启动后校验就绪，失败自动重启",
+                       variable=self.launch_verify_var,
+                       font=self.f_small, bg=CARD, fg=TEXT_SUB,
+                       selectcolor=CARD, activebackground=CARD,
+                       activeforeground=TEXT).pack(side="left", padx=(0, 12))
+        tk.Label(verify_row, text="就绪超时", font=self.f_small, bg=CARD,
+                 fg=TEXT_SUB).pack(side="left")
+        self.verify_timeout_var = tk.StringVar(value="300")
+        ttk.Spinbox(verify_row, from_=60, to=900, increment=30, width=4,
+                    textvariable=self.verify_timeout_var,
+                    font=("Consolas", 9), style="Dark.TSpinbox").pack(side="left", padx=4)
+        tk.Label(verify_row, text="秒  重试", font=self.f_small, bg=CARD,
+                 fg=TEXT_SUB).pack(side="left")
+        self.verify_retries_var = tk.StringVar(value="2")
+        ttk.Spinbox(verify_row, from_=0, to=5, width=2,
+                    textvariable=self.verify_retries_var,
+                    font=("Consolas", 9), style="Dark.TSpinbox").pack(side="left", padx=4)
+        tk.Label(verify_row, text="次", font=self.f_small, bg=CARD,
+                 fg=TEXT_SUB).pack(side="left")
+        self.mumu_watchdog_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(verify_row, text="运行中掉线自动拉起",
+                       variable=self.mumu_watchdog_var,
+                       font=self.f_small, bg=CARD, fg=TEXT_SUB,
+                       selectcolor=CARD, activebackground=CARD,
+                       activeforeground=TEXT).pack(side="left", padx=(12, 0))
+        for _v in (self.launch_verify_var, self.mumu_watchdog_var,
+                   self.verify_timeout_var, self.verify_retries_var):
+            _v.trace_add("write", self._on_verify_setting_changed)
 
         # 实例列表
         list_panel = panel(p, "实例列表", ACCENT)
@@ -2457,6 +2487,11 @@ class EmulatorShutdownApp:
 
             should_shutdown = self.shutdown_var.get()
             _log_info(f"定时执行: should_shutdown={should_shutdown}")
+            # 定时关闭会把模拟器进程直接杀掉：先解除 MuMu 看护，避免掉线拉起和关机打架
+            with self._mumu_watch_lock:
+                for _wi in list(self._mumu_watch):
+                    self._mumu_watch[_wi] = False
+                self._mumu_watch_miss.clear()
             def _on_done(count, success, fail_count, failed_names, _, shutdown_executed):
                 _log_info(f"定时执行完成: id={t.get('id')} count={count} success={success} shutdown_executed={shutdown_executed}")
                 def _ui():
@@ -2523,6 +2558,12 @@ class EmulatorShutdownApp:
             else:
                 tip = "5 秒后只关闭模拟器，不会关机 —— 未勾选「关闭后关机」"
             self._toast("测试-关闭任务", tip, 6000)
+
+            # 测试关闭也会杀掉模拟器进程：解除 MuMu 看护
+            with self._mumu_watch_lock:
+                for _wi in list(self._mumu_watch):
+                    self._mumu_watch[_wi] = False
+                self._mumu_watch_miss.clear()
 
             def _done(c, s, fc, fn, _backup, se):
                 if se:
@@ -2651,16 +2692,25 @@ class EmulatorShutdownApp:
                     # 放在主线程会把界面卡住几十秒，必须在这里解析。
                     dnconsole = self._ld_paths.get("dnconsole") if self._ld_paths else None
                     mumu_path = self._mumu_path
-                    if not dnconsole or not os.path.isfile(dnconsole):
-                        from ld_instance_manager import auto_detect_paths, auto_detect_mumu
-                        _detected = auto_detect_paths()
-                        dnconsole = _detected.get("dnconsole", "") or dnconsole
-                        if not mumu_path or not os.path.isfile(mumu_path):
-                            mumu_path = _detected.get("mumu_manager_path", "")
-                        if not mumu_path or not os.path.isfile(mumu_path):
-                            info = auto_detect_mumu()
-                            if info.get("manager_path"):
-                                mumu_path = info["manager_path"]
+                    # auto_detect_paths / auto_detect_mumu 会全盘遍历并调用 PowerShell，
+                    # 缓存过期后一次可达十几秒：只在本任务真正用到对应模拟器且路径缺失时
+                    # 才探测，MuMu-only 任务不再因 dnconsole 缺失而白跑一遍 LD 全量探测
+                    _need_ld = bool(ld_names) and not (dnconsole and os.path.isfile(dnconsole))
+                    _need_mumu = bool(mumu_keys) and not (mumu_path and os.path.isfile(mumu_path))
+                    if _need_ld or _need_mumu:
+                        _detected = {}
+                        if _need_ld:
+                            from ld_instance_manager import auto_detect_paths
+                            _detected = auto_detect_paths()
+                            dnconsole = _detected.get("dnconsole", "") or dnconsole
+                        if _need_mumu:
+                            if _detected.get("mumu_manager_path"):
+                                mumu_path = _detected["mumu_manager_path"]
+                            if not (mumu_path and os.path.isfile(mumu_path)):
+                                from ld_instance_manager import auto_detect_mumu
+                                info = auto_detect_mumu()
+                                if info.get("manager_path"):
+                                    mumu_path = info["manager_path"]
                         _log_info(f"_time_up: 自动探测 dnconsole={dnconsole}, mumu_path={mumu_path}")
 
                     # 仅在有 LD 实例时才需要 dnconsole
@@ -2690,19 +2740,52 @@ class EmulatorShutdownApp:
                         )
                         ok += sum(1 for _, s, _ in results if s)
 
-                    # MuMu
+                    # MuMu（间隔放在实例之间而非最后一个之后，避免收尾白等一个周期）
+                    # 错峰下发启动后并行校验就绪；未就绪自动重启重试，直到落定
                     if mumu_keys and mumu_path:
-                        from ld_instance_manager import launch_mumu_instance
+                        from ld_instance_manager import launch_mumu_instances_verified
+                        _mumu_idx = []
                         for k in mumu_keys:
-                            idx = int(k.replace("mumu_", ""))
                             try:
-                                succ_mu, _ = launch_mumu_instance(mumu_path, idx)
-                                if succ_mu:
-                                    ok += 1
+                                _mumu_idx.append(int(k.replace("mumu_", "")))
+                            except ValueError:
+                                pass
+                        if _mumu_idx:
+                            with self._mumu_watch_lock:
+                                self._mumu_watch_verify.update(_mumu_idx)
 
-                                time.sleep(_interval)
-                            except Exception as _e_mu:
-                                _log_error(f"_time_up _work: MuMu {idx} 启动失败: {_e_mu}")
+                            def _on_mu_status(s):
+                                self.root.after(0, lambda: t["vars"]["st_lbl"].config(text=str(s)[:30], fg=YELLOW))
+
+                            _verify = self._read_launch_verify()
+                            if _verify.get("enabled", True):
+                                _res = launch_mumu_instances_verified(
+                                    mumu_path, _mumu_idx, stagger=_interval,
+                                    timeout=_verify.get("timeout", 300),
+                                    max_retries=_verify.get("retries", 2),
+                                    on_status=_on_mu_status)
+                            else:
+                                # 校验关闭：保持旧版行为，只下发启动
+                                from ld_instance_manager import launch_mumu_instance
+                                _res = {}
+                                for _mi, _i in enumerate(_mumu_idx):
+                                    if _mi:
+                                        time.sleep(_interval)
+                                    try:
+                                        _ok, _msg = launch_mumu_instance(mumu_path, _i)
+                                        _res[_i] = {"ok": bool(_ok), "msg": _msg, "stage": "no_verify"}
+                                    except Exception as _e_mu:
+                                        _res[_i] = {"ok": False, "msg": str(_e_mu), "stage": "exception"}
+                            with self._mumu_watch_lock:
+                                for _i, _r in _res.items():
+                                    self._mumu_watch_verify.discard(_i)
+                                    # 无论成败都记为“期望运行”，掉线交给看护兜底（带冷却与防抖）
+                                    self._mumu_watch[_i] = True
+                                    if _r.get("ok"):
+                                        ok += 1
+                                        _log_info(f"_time_up _work: MuMu {_i} 已就绪")
+                                    else:
+                                        _log_error(f"_time_up _work: MuMu {_i} 启动校验失败: {_r.get('msg')}")
 
                     def _ui():
                         t["_executing"] = False
@@ -2954,20 +3037,33 @@ class EmulatorShutdownApp:
                         for _ in ld_names:
                             _log_error("测试启动: dnconsole 不可用，跳过 LDPlayer 实例")
 
-                # MuMu
+                # MuMu：与定时启动一致，走就绪校验 + 失败自动重启
                 if mumu_keys and mumu_path:
                     self._mumu_path = mumu_path
-                    from ld_instance_manager import launch_mumu_instance
+                    from ld_instance_manager import launch_mumu_instances_verified
+                    _mumu_idx = []
                     for k in mumu_keys:
-                        idx = int(k.replace("mumu_", ""))
                         try:
-                            ok, msg = launch_mumu_instance(mumu_path, idx)
-                            if ok:
-                                succ += 1
-
-                            time.sleep(3)
-                        except Exception as e:
-                            _log_error(f"测试启动 MuMu {idx}: {e}")
+                            _mumu_idx.append(int(k.replace("mumu_", "")))
+                        except ValueError:
+                            pass
+                    if _mumu_idx:
+                        with self._mumu_watch_lock:
+                            self._mumu_watch_verify.update(_mumu_idx)
+                        _verify = self._read_launch_verify()
+                        _res = launch_mumu_instances_verified(
+                            mumu_path, _mumu_idx, stagger=3,
+                            timeout=_verify.get("timeout", 300),
+                            max_retries=_verify.get("retries", 2),
+                            on_status=lambda s: self.root.after(0, lambda: self.launch_status_var.set(str(s)[:40])))
+                        with self._mumu_watch_lock:
+                            for _i, _r in _res.items():
+                                self._mumu_watch_verify.discard(_i)
+                                self._mumu_watch[_i] = True
+                                if _r.get("ok"):
+                                    succ += 1
+                                else:
+                                    _log_error(f"测试启动 MuMu {_i} 校验失败: {_r.get('msg')}")
 
                 fail = total - succ
                 self.root.after(0, lambda: self._toast(
@@ -2997,6 +3093,11 @@ class EmulatorShutdownApp:
 
         should_shutdown = self.shutdown_var.get()
         # 直接执行，不再弹确认框
+        # 立即关闭是主动行为：解除 MuMu 看护，避免被重新拉起
+        with self._mumu_watch_lock:
+            for _wi in list(self._mumu_watch):
+                self._mumu_watch[_wi] = False
+            self._mumu_watch_miss.clear()
 
         graceful_kill_async(
             on_done=lambda count, success, fail_count, failed_names, backup_msg, shutdown_executed: None if self._destroyed else self.root.after(0, lambda: self._on_kill_done(
@@ -3127,6 +3228,13 @@ class EmulatorShutdownApp:
             config["auto_launch_instances"] = list(self._auto_launch_instances)
             config["shutdown_always"] = self.shutdown_var.get()
             config["restart_always"] = self.restart_var.get()
+            # 启动校验/看护设置（读镜像值，工作线程调用也安全）
+            verify = getattr(self, "_verify_cache", None)
+            if verify:
+                config["launch_verify_enabled"] = bool(verify.get("enabled", True))
+                config["launch_verify_timeout"] = int(verify.get("timeout", 300))
+                config["launch_verify_retries"] = int(verify.get("retries", 2))
+                config["mumu_watchdog"] = bool(verify.get("watchdog", True))
             _log_info(f"_save_tasks_config: 关闭={len(shutdown_data)}个 启动={len(launch_data)}个")
 
             # 保护：保存时确保 paths 不被擦除（按钮路径用 self._ld_paths，定时器读 config）
@@ -3154,6 +3262,26 @@ class EmulatorShutdownApp:
         self.auto_launch_var.set(config.get("auto_launch", False))
         self.shutdown_var.set(config.get("shutdown_always", True))
         self.restart_var.set(config.get("restart_always", False))
+        # 启动校验/看护设置（UI 已在 _build_ui_v2 建好，这里直接回填）
+        try:
+            if hasattr(self, "_verify_cache"):
+                self._verify_cache["enabled"] = bool(config.get("launch_verify_enabled", True))
+                try:
+                    self._verify_cache["timeout"] = max(60, min(900, int(config.get("launch_verify_timeout", 300))))
+                except (ValueError, TypeError):
+                    pass
+                try:
+                    self._verify_cache["retries"] = max(0, min(5, int(config.get("launch_verify_retries", 2))))
+                except (ValueError, TypeError):
+                    pass
+                self._verify_cache["watchdog"] = bool(config.get("mumu_watchdog", True))
+                # 回填 UI 控件（trace 回调会再次触发保存，有 _config_loaded 保护，无碍）
+                self.launch_verify_var.set(self._verify_cache["enabled"])
+                self.verify_timeout_var.set(str(self._verify_cache["timeout"]))
+                self.verify_retries_var.set(str(self._verify_cache["retries"]))
+                self.mumu_watchdog_var.set(self._verify_cache["watchdog"])
+        except Exception as e:
+            _log_error(f"回填启动校验设置失败: {e}")
         for t in self.shutdown_tasks:
             if t["enabled"] and t["mode"] == "fixed":
                 self._inline_start(t)
@@ -3297,6 +3425,31 @@ class EmulatorShutdownApp:
         if not isinstance(value, int) or value < 0:
             return default
         return value
+
+    def _on_verify_setting_changed(self, *_args):
+        """启动校验/看护设置变化：刷新镜像值并持久化（_save_tasks_config 自带加载保护）"""
+        cache = getattr(self, "_verify_cache", None)
+        if cache is None:
+            return
+        try:
+            cache["timeout"] = max(60, min(900, int(float(self.verify_timeout_var.get()))))
+        except (ValueError, TypeError):
+            pass
+        try:
+            cache["retries"] = max(0, min(5, int(float(self.verify_retries_var.get()))))
+        except (ValueError, TypeError):
+            pass
+        try:
+            cache["enabled"] = bool(self.launch_verify_var.get())
+            cache["watchdog"] = bool(self.mumu_watchdog_var.get())
+        except Exception:
+            pass
+        self._save_tasks_config()
+
+    def _read_launch_verify(self):
+        """读取启动校验设置。工作线程也能安全调用（读的是镜像 dict 而非 Tk 变量）"""
+        return dict(getattr(self, "_verify_cache",
+                            {"enabled": True, "timeout": 300, "retries": 2, "watchdog": True}))
 
     def _validate_ld_path(self, raw_path):
         """验证并保存 LDPlayer 路径"""
@@ -3690,6 +3843,7 @@ class EmulatorShutdownApp:
                     _vendor_header("MuMu 模拟器", ACCENT, [
                         ("关闭全部", self._on_mumu_shutdown_all, "outline-danger"),
                         ("启动全部", self._on_mumu_launch_all, "outline-success"),
+                        ("修复管理器", self._mumu_fix_manager_ui, "outline"),
                         ("诊断", self._mumu_diagnose, "outline"),
                     ])
                     for inst in mumu_instances:
@@ -3807,26 +3961,41 @@ class EmulatorShutdownApp:
                     ok = sum(1 for _, s, _ in results if s)
                     self.root.after(0, lambda: self.launch_status_var.set(f"自启动完成 {ok}/{len(results)}"))
 
-            # ---- MuMu 自启动 ----
+            # ---- MuMu 自启动（错峰启动 + 就绪校验 + 失败自动重启）----
             if selected_mumu:
-                from ld_instance_manager import launch_mumu_instance
                 self.root.after(0, lambda: self.launch_status_var.set(f"正在启动 {len(selected_mumu)} 个 MuMu 实例..."))
+                _mumu_idx = [inst['index'] for name in selected_mumu
+                             for inst in self._mumu_instances if inst.get('name') == name]
                 ok = 0
-                for name in selected_mumu:
-                    for inst in self._mumu_instances:
-                        if inst.get('name') == name:
-                            idx = inst['index']
-                            result = launch_mumu_instance(self._mumu_path, idx)
-                            # MuMu 控制函数返回 (success, message)，不能直接判断元组。
-                            if isinstance(result, tuple):
-                                launched, _ = result
-                            else:
-                                launched = bool(result)
-                            if launched:
-                                ok += 1
-
-                            break
-                    time.sleep(interval)
+                if _mumu_idx:
+                    with self._mumu_watch_lock:
+                        self._mumu_watch_verify.update(_mumu_idx)
+                    _verify = self._read_launch_verify()
+                    if _verify.get("enabled", True):
+                        from ld_instance_manager import launch_mumu_instances_verified
+                        _res = launch_mumu_instances_verified(
+                            self._mumu_path, _mumu_idx, stagger=interval,
+                            timeout=_verify.get("timeout", 300),
+                            max_retries=_verify.get("retries", 2))
+                    else:
+                        from ld_instance_manager import launch_mumu_instance
+                        _res = {}
+                        for _mi, _i in enumerate(_mumu_idx):
+                            if _mi:
+                                time.sleep(interval)
+                            try:
+                                _ok, _msg = launch_mumu_instance(self._mumu_path, _i)
+                                _res[_i] = {"ok": bool(_ok), "msg": _msg, "stage": "no_verify"}
+                            except Exception as _e_mu:
+                                _res[_i] = {"ok": False, "msg": str(_e_mu), "stage": "exception"}
+                    ok = sum(1 for _r in _res.values() if _r.get("ok"))
+                    with self._mumu_watch_lock:
+                        for _i in _mumu_idx:
+                            self._mumu_watch_verify.discard(_i)
+                            self._mumu_watch[_i] = True
+                    for _i, _r in _res.items():
+                        if not _r.get("ok"):
+                            _log_error(f"MuMu 自启动校验失败: idx={_i} {_r.get('msg')}")
                 self.root.after(0, lambda: self.launch_status_var.set(f"MuMu 自启动完成 {ok}/{len(selected_mumu)}"))
 
             self.root.after(0, self._scan_and_display_instances)
@@ -4301,6 +4470,11 @@ class EmulatorShutdownApp:
                 try:
                     vms_cfg = ld_paths_snap.get("vms_config_dir")
                     mp = ld_paths_snap.get("multiplayer_path")
+                    # 配置里存的路径可能已失效（换机/卸载/移动），按缺失处理重新探测
+                    if vms_cfg and not os.path.isdir(vms_cfg):
+                        vms_cfg = None
+                    if mp and not os.path.isdir(mp):
+                        mp = None
                     if not vms_cfg or not mp:
                         from ld_instance_manager import auto_detect_paths
                         detected = auto_detect_paths()
@@ -4312,12 +4486,22 @@ class EmulatorShutdownApp:
 
                     count, msg = restore_snapshot(snap['path'], vms_cfg, mp_cfg,
                                                   mumu_vms_dir=mumu_vms_snap)
-                    _log_info(f"恢复快照: {msg}（快照={snap['name']}）")
 
-                    def _ui():
-                        messagebox.showinfo("恢复完成", msg)
-                        win.destroy()
-                        self._scan_and_display_instances()
+                    if count > 0:
+                        _log_info(f"恢复快照成功: {msg}（快照={snap['name']}）")
+
+                        def _ui():
+                            messagebox.showinfo("恢复完成", msg)
+                            win.destroy()
+                            self._scan_and_display_instances()
+                    else:
+                        # 失败时保留选择窗口，用户可以直接换一个快照再试
+                        _log_info(f"恢复快照失败: {msg}（快照={snap['name']}）")
+
+                        def _ui():
+                            messagebox.showwarning(
+                                "恢复失败",
+                                f"{msg}\n\n快照文件未受影响，可另选快照重试。")
                     self.root.after(0, _ui)
                 except Exception as e:
                     _log_error(f"恢复快照异常: {e}")
@@ -4675,35 +4859,6 @@ class EmulatorShutdownApp:
 
     # ---------- 日志面板 ----------
 
-    def _find_config_file(self):
-        """搜索 instance_config.json"""
-        candidates = []
-
-        # 1. 从 ld_instance_manager 的 TOOL_CONFIG_FILE
-        try:
-            from ld_instance_manager import TOOL_CONFIG_FILE
-            candidates.append(TOOL_CONFIG_FILE)
-        except Exception as _e:
-            pass
-
-        # 2. 从 sys.argv[0]（启动路径）
-        try:
-            argv_dir = os.path.dirname(os.path.abspath(sys.argv[0]))
-            candidates.append(os.path.join(argv_dir, "instance_config.json"))
-        except Exception as _e:
-            pass
-
-        # 3. 从当前工作目录
-        try:
-            candidates.append(os.path.join(os.getcwd(), "instance_config.json"))
-        except Exception as _e:
-            pass
-
-        for path in candidates:
-            if path and os.path.isfile(path):
-                return path
-        return None
-
     def _apply_detected_paths(self, detected):
         """应用自动搜索到的模拟器路径到实例变量"""
         if self._destroyed:
@@ -4783,18 +4938,154 @@ class EmulatorShutdownApp:
 
     # ---------- MuMu 控制 ----------
 
+    WATCHDOG_INTERVAL_SEC = 60     # 巡检周期
+    WATCHDOG_DEBOUNCE = 2          # 连续 N 个周期确认掉线才动手，防状态抖动误杀
+    WATCHDOG_COOLDOWN_SEC = 600    # 同一实例两次自动拉起的最小间隔，防无限重启循环
+
+    def _start_mumu_watchdog(self):
+        """启动 MuMu 掉线看护线程（daemon，随主进程退出）"""
+        def _loop():
+            while not self._destroyed:
+                time.sleep(self.WATCHDOG_INTERVAL_SEC)
+                if self._destroyed:
+                    break
+                try:
+                    self._mumu_watchdog_once()
+                except Exception as _e:
+                    _log_error(f"MuMu 看护异常: {_e}")
+        threading.Thread(target=_loop, daemon=True, name="mumu-watchdog").start()
+
+    def _mumu_sync_watch_from_running(self):
+        """把当前已在运行的 MuMu 实例纳入看护（工具重启后不丢看护）"""
+        # MuMu 路径可能由后台探测延迟就绪，最多等 2 分钟
+        for _ in range(12):
+            if self._destroyed:
+                return
+            if self._mumu_path:
+                break
+            time.sleep(10)
+        if not self._mumu_path or self._destroyed:
+            return
+        try:
+            from ld_instance_manager import query_mumu_states
+        except Exception as _e:
+            _log_error(f"看护初始化失败（导入 query_mumu_states）: {_e}")
+            return
+        states = query_mumu_states(self._mumu_path)
+        with self._mumu_watch_lock:
+            for idx, st in states.items():
+                if st.get("is_process_started"):
+                    self._mumu_watch[idx] = True
+        _log_info(f"[WATCHDOG] 看护初始化完成，当前在跑实例: "
+                  f"{sorted(i for i, s in states.items() if s.get('is_process_started')) or '无'}")
+
+    def _mumu_watchdog_once(self):
+        """看护单次巡检：期望运行的实例掉线则自动拉起 + 错误弹窗自动点重启"""
+        if not self._read_launch_verify().get("watchdog", True):
+            return
+        if not self._mumu_path or self._destroyed:
+            return
+        with self._mumu_watch_lock:
+            expected = [i for i, v in self._mumu_watch.items()
+                        if v and i not in self._mumu_watch_verify]
+        if not expected:
+            return
+        from ld_instance_manager import (query_mumu_states, launch_mumu_verified,
+                                         auto_restart_mumu_on_error)
+        states = query_mumu_states(self._mumu_path)
+        now = time.time()
+        for idx in expected:
+            st = states.get(idx) or {}
+            if st.get("is_process_started"):
+                self._mumu_watch_miss[idx] = 0
+                continue
+            miss = self._mumu_watch_miss.get(idx, 0) + 1
+            self._mumu_watch_miss[idx] = miss
+            if miss < self.WATCHDOG_DEBOUNCE:
+                continue
+            if now - self._mumu_watch_cooldown.get(idx, 0) < self.WATCHDOG_COOLDOWN_SEC:
+                continue
+            self._mumu_watch_cooldown[idx] = now
+            _log_info(f"[WATCHDOG] MuMu {idx} 掉线（期望运行中），自动重启")
+            if not self._destroyed:
+                self.root.after(0, lambda i=idx: self._toast(
+                    "MuMu 看护", f"实例 {i} 掉线，正在自动重启…", 5000))
+            with self._mumu_watch_lock:
+                self._mumu_watch_verify.add(idx)
+
+            def _fix(i=idx):
+                ok, msg = False, ""
+                try:
+                    _verify = self._read_launch_verify()
+                    ok, msg, _stage = launch_mumu_verified(
+                        self._mumu_path, i,
+                        timeout=_verify.get("timeout", 300), max_retries=1)
+                except Exception as _e:
+                    msg = str(_e)
+                    _log_error(f"[WATCHDOG] MuMu {i} 自动重启异常: {_e}")
+                with self._mumu_watch_lock:
+                    self._mumu_watch_verify.discard(i)
+                _log_info(f"[WATCHDOG] MuMu {i} 自动重启{'成功' if ok else '失败'}: {msg}")
+                if not self._destroyed:
+                    self.root.after(0, lambda s=ok, m=msg, ii=i: self._toast(
+                        "MuMu 看护" if s else "MuMu 看护失败", f"实例 {ii}: {m}", 6000))
+                    if ok:
+                        self._schedule_rescan(500)
+            threading.Thread(target=_fix, daemon=True).start()
+        # 错误弹窗（运行终止/启动失败等）自动点「重启」按钮（有会话级点击上限防循环）
+        try:
+            clicked = auto_restart_mumu_on_error()
+            if clicked:
+                _log_info(f"[WATCHDOG] 自动点击 MuMu 错误弹窗重启按钮 x{clicked}")
+        except Exception as _e:
+            _log_error(f"[WATCHDOG] 弹窗扫描异常: {_e}")
+
+    def _mumu_fix_manager_ui(self):
+        """一键修复 MuMu 管理器「识别不到实例」：只重启管理器 UI，不动实例"""
+        if not self._mumu_path:
+            messagebox.showinfo("提示", "尚未检测到 MuMu 路径，请先扫描实例")
+            return
+        if not messagebox.askyesno(
+                "修复管理器显示",
+                "将重启 MuMu 管理器窗口（MuMuNxMain）以恢复实例识别。\n"
+                "正在运行的模拟器实例不会受影响。继续？"):
+            return
+        def _work():
+            from ld_instance_manager import restart_mumu_manager_ui
+            ok, msg = restart_mumu_manager_ui(self._mumu_path)
+            if not self._destroyed:
+                self.root.after(0, lambda s=ok, m=msg: self._toast(
+                    "修复管理器" if s else "修复失败", m, 5000))
+        threading.Thread(target=_work, daemon=True).start()
+
     def _on_mumu_launch_one(self, index):
-        """启动单个 MuMu 实例"""
+        """启动单个 MuMu 实例（带就绪校验，失败自动重启）"""
+        with self._mumu_watch_lock:
+            if index in self._mumu_watch_verify:
+                return  # 已有校验在跑，避免重复拉起
+            self._mumu_watch_verify.add(index)
         def _work():
             try:
-                from ld_instance_manager import launch_mumu_instance
-                ok, msg = launch_mumu_instance(self._mumu_path, index)
-                result = {"success": ok, "message": msg}
+                from ld_instance_manager import launch_mumu_verified
+                _verify = self._read_launch_verify()
+                if _verify.get("enabled", True):
+                    ok, msg, _stage = launch_mumu_verified(
+                        self._mumu_path, index,
+                        timeout=_verify.get("timeout", 300),
+                        max_retries=_verify.get("retries", 2))
+                else:
+                    from ld_instance_manager import launch_mumu_instance
+                    ok, msg = launch_mumu_instance(self._mumu_path, index)
+                with self._mumu_watch_lock:
+                    self._mumu_watch_verify.discard(index)
+                    self._mumu_watch[index] = True
                 if not self._destroyed:
-                    self.root.after(0, lambda: self._toast(
-                        "启动结果" if result["success"] else "启动失败", result["message"]))
+                    self.root.after(0, lambda s=ok, m=msg: self._toast(
+                        "启动结果" if s else "启动失败", m))
                     self._schedule_rescan(500)
             except Exception as _e:
+                with self._mumu_watch_lock:
+                    self._mumu_watch_verify.discard(index)
                 _log_error(f"MuMu 启动单个实例异常: idx={index} {_e}")
                 try:
                     self.root.after(0, lambda e=_e: self._toast("启动失败", str(e), 4000))
@@ -4807,6 +5098,10 @@ class EmulatorShutdownApp:
         def _work():
             try:
                 ok, msg = shutdown_mumu_instance(self._mumu_path, index)
+                # 主动关闭：解除看护，避免看护线程把它重新拉起
+                with self._mumu_watch_lock:
+                    self._mumu_watch[index] = False
+                    self._mumu_watch_miss.pop(index, None)
                 self.root.after(0, lambda succ=ok, m=msg: self._toast(
                     "关闭结果" if succ else "关闭失败", m, 4000))
                 self._schedule_rescan(500)
@@ -4819,37 +5114,46 @@ class EmulatorShutdownApp:
         threading.Thread(target=_work, daemon=True).start()
 
     def _on_mumu_launch_all(self):
-        """启动所有 MuMu 实例（后台线程启动，不阻塞 UI）"""
+        """启动所有 MuMu 实例（错峰启动 + 就绪校验 + 失败自动重启，不阻塞 UI）"""
         if not self._mumu_instances:
             return
         total = len(self._mumu_instances)
-        success = [0]
-        success_lock = threading.Lock()
-        threads = []
-
-        def _launch_one(idx):
-            try:
-                from ld_instance_manager import launch_mumu_instance
-                r_ok, r_msg = launch_mumu_instance(self._mumu_path, idx)
-                if r_ok:
-                    with success_lock:
-                        success[0] += 1
-            except Exception as _e:
-                _log_error(f"MuMu 批量启动异常: idx={idx} {_e}")
 
         def _work():
             try:
-                for inst in self._mumu_instances:
-                    t = threading.Thread(target=_launch_one, args=(inst['index'],), daemon=True)
-                    t.start()
-                    threads.append(t)
-                    try:
-                        delay = self._read_launch_interval()
-                    except (ValueError, TypeError):
-                        delay = 5
-                    time.sleep(delay)
-                for t in threads:
-                    t.join(timeout=600)
+                _indices = [inst['index'] for inst in self._mumu_instances]
+                with self._mumu_watch_lock:
+                    self._mumu_watch_verify.update(_indices)
+                _verify = self._read_launch_verify()
+                try:
+                    delay = self._read_launch_interval()
+                except (ValueError, TypeError):
+                    delay = 5
+                if _verify.get("enabled", True):
+                    from ld_instance_manager import launch_mumu_instances_verified
+                    _res = launch_mumu_instances_verified(
+                        self._mumu_path, _indices, stagger=delay,
+                        timeout=_verify.get("timeout", 300),
+                        max_retries=_verify.get("retries", 2))
+                else:
+                    from ld_instance_manager import launch_mumu_instance
+                    _res = {}
+                    for _mi, _i in enumerate(_indices):
+                        if _mi:
+                            time.sleep(delay)
+                        try:
+                            _ok, _msg = launch_mumu_instance(self._mumu_path, _i)
+                            _res[_i] = {"ok": bool(_ok), "msg": _msg, "stage": "no_verify"}
+                        except Exception as _e_mu:
+                            _res[_i] = {"ok": False, "msg": str(_e_mu), "stage": "exception"}
+                success[0] = sum(1 for _r in _res.values() if _r.get("ok"))
+                with self._mumu_watch_lock:
+                    for _i in _indices:
+                        self._mumu_watch_verify.discard(_i)
+                        self._mumu_watch[_i] = True
+                for _i, _r in _res.items():
+                    if not _r.get("ok"):
+                        _log_error(f"MuMu 批量启动校验失败: idx={_i} {_r.get('msg')}")
                 self.root.after(0, lambda: self._toast("启动完成", f"成功 {success[0]}/{total}"))
                 self._schedule_rescan(500)
             except Exception as _e:
@@ -4876,6 +5180,11 @@ class EmulatorShutdownApp:
                             success += 1
                     except Exception as _e_one:
                         _log_error(f"MuMu 批量关闭单实例异常: idx={inst.get('index')} {_e_one}")
+                # 主动关闭：整体解除看护
+                with self._mumu_watch_lock:
+                    for _i in list(self._mumu_watch):
+                        self._mumu_watch[_i] = False
+                    self._mumu_watch_miss.clear()
                 self.root.after(0, lambda: self._toast(
                     "关闭完成", f"成功 {success}/{total}", 4000))
                 self._schedule_rescan(500)

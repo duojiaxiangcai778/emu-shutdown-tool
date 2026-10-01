@@ -615,60 +615,89 @@ def save_snapshot(vms_config_dir, multiplayer_config_dir, snapshot_base_dir, mum
 def restore_snapshot(snapshot_dir, vms_config_dir, multiplayer_config_dir, mumu_vms_dir=None):
     """
     恢复配置快照（同时恢复 LDPlayer + MuMu 配置）
+
+    容错与 save_snapshot 对齐：任一侧目录不可用只跳过该侧，
+    不再让整个恢复直接失败（否则 MuMu-only 机器上所有快照都恢复不了）。
     返回: (成功数, 消息)
     """
     if not os.path.isdir(snapshot_dir):
         return 0, "快照目录不存在"
-    if not vms_config_dir or not os.path.isdir(vms_config_dir):
-        return 0, "实例配置目录无效"
 
     restored = 0
     errors = []
+    skips = []
 
     # 恢复 LDPlayer 实例配置（排除全局配置 leidians.config）
-    for fname in os.listdir(snapshot_dir):
-        if fname.endswith('.config') and fname.startswith('leidian') and fname != 'leidians.config':
-            src = os.path.join(snapshot_dir, fname)
-            dst = os.path.join(vms_config_dir, fname)
-            try:
-                shutil.copy2(src, dst)
-                restored += 1
-            except Exception as e:
-                errors.append(f"{fname}: {e}")
+    vms_ok = bool(vms_config_dir) and os.path.isdir(vms_config_dir)
+    if vms_ok:
+        for fname in os.listdir(snapshot_dir):
+            if fname.endswith('.config') and fname.startswith('leidian') and fname != 'leidians.config':
+                src = os.path.join(snapshot_dir, fname)
+                dst = os.path.join(vms_config_dir, fname)
+                try:
+                    shutil.copy2(src, dst)
+                    restored += 1
+                except Exception as e:
+                    errors.append(f"{fname}: {e}")
 
-    # 恢复全局配置到 vms_config_dir（leidians.config 在此目录）
-    global_cfg = os.path.join(snapshot_dir, 'leidians.config')
-    if os.path.isfile(global_cfg) and vms_config_dir and os.path.isdir(vms_config_dir):
-        dst = os.path.join(vms_config_dir, 'leidians.config')
-        try:
-            shutil.copy2(global_cfg, dst)
-        except Exception as e:
-            errors.append(f"leidians.config: {e}")
+        # 恢复全局配置到 vms_config_dir（leidians.config 在此目录）
+        global_cfg = os.path.join(snapshot_dir, 'leidians.config')
+        if os.path.isfile(global_cfg):
+            try:
+                shutil.copy2(global_cfg, os.path.join(vms_config_dir, 'leidians.config'))
+            except Exception as e:
+                errors.append(f"leidians.config: {e}")
+    else:
+        skips.append("雷电配置目录不可用，已跳过雷电部分")
 
     # 恢复 MuMu 实例配置
     mumu_restored = 0
     mumu_snap = os.path.join(snapshot_dir, "mumu_configs")
-    if os.path.isdir(mumu_snap) and mumu_vms_dir and os.path.isdir(mumu_vms_dir):
+    snap_has_mumu = os.path.isdir(mumu_snap) and any(
+        f.endswith(".json") for f in os.listdir(mumu_snap))
+    mumu_ok = bool(mumu_vms_dir) and os.path.isdir(mumu_vms_dir)
+    if snap_has_mumu and mumu_ok:
+        # 目录名里的引擎版本会随升级变化（MuMuPlayer-12.0-0 → 15.0-0），
+        # 精确名匹配不上时按实例号回退匹配，取同实例号下引擎版本最高的目录
+        current_vms = {}
+        for entry in os.listdir(mumu_vms_dir):
+            parsed = parse_mumu_vm_dir(entry)
+            if not parsed or not os.path.isdir(os.path.join(mumu_vms_dir, entry)):
+                continue
+            ver, idx = parsed
+            if idx not in current_vms or ver > current_vms[idx][0]:
+                current_vms[idx] = (ver, entry)
         for fname in os.listdir(mumu_snap):
             if not fname.endswith(".json"):
                 continue
-            inst_name = fname.replace(".json", "")  # MuMuPlayer-12.0-0
-            dst_dir = os.path.join(mumu_vms_dir, inst_name, "configs")
-            dst = os.path.join(dst_dir, "vm_config.json")
-            if not os.path.isdir(dst_dir):
+            inst_name = fname[:-len(".json")]  # MuMuPlayer-12.0-0
+            inst_dir = os.path.join(mumu_vms_dir, inst_name)
+            if not os.path.isdir(inst_dir):
+                parsed = parse_mumu_vm_dir(inst_name)
+                if parsed and parsed[1] in current_vms:
+                    inst_dir = os.path.join(mumu_vms_dir, current_vms[parsed[1]][1])
+            if not os.path.isdir(inst_dir):
+                errors.append(f"{inst_name}: 本机不存在对应实例目录")
                 continue
+            dst = os.path.join(inst_dir, "configs", "vm_config.json")
             try:
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
                 shutil.copy2(os.path.join(mumu_snap, fname), dst)
                 mumu_restored += 1
             except Exception as e:
                 errors.append(f"{fname}: {e}")
+    elif snap_has_mumu and not mumu_ok:
+        skips.append("MuMu 实例目录不可用，已跳过 MuMu 部分")
 
-    parts = [f"已恢复 LDPlayer {restored} 个实例"]
-    if mumu_restored:
-        parts.append(f"MuMu {mumu_restored} 个实例")
-    msg = "、".join(parts)
+    parts = []
+    if vms_ok:
+        parts.append(f"已恢复雷电 {restored} 个实例")
+    if snap_has_mumu and mumu_ok:
+        parts.append(f"已恢复 MuMu {mumu_restored} 个实例")
+    parts.extend(skips)
     if errors:
-        msg += f"，{len(errors)} 个失败: " + "; ".join(errors)
+        parts.append(f"{len(errors)} 个失败: " + "; ".join(errors))
+    msg = "、".join(parts) if parts else "快照为空，没有可恢复的内容"
     return restored + mumu_restored, msg
 
 
@@ -929,19 +958,6 @@ def save_tool_config(config):
         except Exception as _e:
             pass
         return False
-
-
-def get_saved_paths():
-    """获取保存的路径配置"""
-    config = load_tool_config()
-    return config.get("paths", {})
-
-
-def save_paths(paths):
-    """保存路径配置"""
-    config = load_tool_config()
-    config["paths"] = paths
-    save_tool_config(config)
 
 
 # ============================================================
@@ -1806,7 +1822,8 @@ def launch_mumu_instance(mumu_manager_path, index):
     try:
         r = subprocess.run(
             [mumu_manager_path, "control", "--vmindex", str(index), "launch"],
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=30,
             cwd=os.path.dirname(mumu_manager_path),
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
@@ -1826,7 +1843,8 @@ def shutdown_mumu_instance(mumu_manager_path, index):
     try:
         r = subprocess.run(
             [mumu_manager_path, "control", "--vmindex", str(index), "shutdown"],
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=30,
             cwd=os.path.dirname(mumu_manager_path),
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
@@ -1837,26 +1855,6 @@ def shutdown_mumu_instance(mumu_manager_path, index):
         return False, "关闭超时"
     except Exception as e:
         return False, f"关闭异常: {str(e)}"
-
-
-def _auto_detect_mumu_path():
-    """快速检测 MuMu 路径（从进程或文件系统）
-    返回: MuMuManager.exe 路径或 None
-    """
-    try:
-        r = subprocess.run(
-            ['wmic', 'process', 'where', "name='MuMuManager.exe'", 'get', 'ExecutablePath'],
-            capture_output=True, text=True, timeout=5,
-            creationflags=subprocess.CREATE_NO_WINDOW
-        )
-        for line in r.stdout.strip().split('\n'):
-            line = line.strip()
-            if line.lower().endswith('mumumanager.exe') and os.path.isfile(line):
-                return line
-    except Exception as _e:
-        pass
-    info = auto_detect_mumu()
-    return info.get("manager_path")
 
 
 # ============================================================
@@ -1984,96 +1982,266 @@ def check_mumu_boot_completed(index, timeout=30, mumu_manager_path=None):
     return False
 
 
-def wait_mumu_ready(mumu_manager_path, index, timeout=180, check_interval=5):
+def query_mumu_instance_state(mumu_manager_path, index, timeout=10):
+    """查询单个 MuMu 实例的实时状态（MuMuManager info，唯一可信状态源）。
+    返回: dict（含 is_process_started / is_android_started 等字段）或 None
     """
-    等待 MuMu 实例完全就绪。
-    流程: launch_mumu_instance → 轮询检查 ADB + boot_completed
+    try:
+        # MuMuManager 输出是 UTF-8（实例名可能是中文），显式指定避免跟随系统 GBK
+        r = subprocess.run(
+            [mumu_manager_path, "info", "--vmindex", str(index)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=timeout,
+            cwd=os.path.dirname(mumu_manager_path),
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        data = json.loads((r.stdout or "").strip())
+        # 兼容两种返回形态：扁平对象，或 {"<index>": {...}}
+        if isinstance(data, dict) and "index" not in data and data:
+            key = str(index)
+            inner = data.get(key)
+            if isinstance(inner, dict):
+                data = inner
+            else:
+                data = next(iter(data.values()))
+        return data if isinstance(data, dict) else None
+    except Exception as e:
+        _log_error(f"[MUMU_STATE] 查询实例 {index} 状态失败: {e}")
+        return None
+
+
+def query_mumu_states(mumu_manager_path, timeout=15):
+    """查询全部 MuMu 实例状态（一次 CLI 调用）。
+    返回: {index:int: 状态dict}；查询失败返回 {}
+    """
+    try:
+        r = subprocess.run(
+            [mumu_manager_path, "info", "--vmindex", "all"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=timeout,
+            cwd=os.path.dirname(mumu_manager_path),
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        data = json.loads((r.stdout or "").strip())
+        if not isinstance(data, dict):
+            return {}
+        states = {}
+        for k, v in data.items():
+            if isinstance(v, dict) and str(k).isdigit():
+                states[int(k)] = v
+        return states
+    except Exception as e:
+        _log_error(f"[MUMU_STATE] 批量查询状态失败: {e}")
+        return {}
+
+
+def restart_mumu_instance(mumu_manager_path, index):
+    """重启单个 MuMu 实例（control restart，失败退化为 shutdown+launch）。
+    返回: (success, message)
+    """
+    try:
+        r = subprocess.run(
+            [mumu_manager_path, "control", "--vmindex", str(index), "restart"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=60,
+            cwd=os.path.dirname(mumu_manager_path),
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        if r.returncode == 0:
+            return True, f"MuMu 实例 {index} 已下发重启"
+        _log_info(f"[MUMU_RESTART] 实例 {index} restart 返回 {r.returncode}，走 shutdown+launch")
+    except Exception as e:
+        _log_error(f"[MUMU_RESTART] 实例 {index} restart 异常: {e}")
+    # 退化路径：先关再开（shutdown 对已死实例可能报错，忽略其结果）
+    try:
+        subprocess.run(
+            [mumu_manager_path, "control", "--vmindex", str(index), "shutdown"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=30,
+            cwd=os.path.dirname(mumu_manager_path),
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        time.sleep(3)
+    except Exception:
+        pass
+    return launch_mumu_instance(mumu_manager_path, index)
+
+
+def wait_mumu_ready(mumu_manager_path, index, timeout=300, check_interval=5):
+    """等待 MuMu 实例完全就绪（只轮询校验，不发起启动）。
+    流程: MuMuManager info 进程状态 → is_android_started → ADB boot_completed
     返回: {"success": bool, "message": str, "elapsed": float, "stage": str}
-    stage: "launch_failed" / "process_not_found" / "adb_connecting" / "booting" / "ready" / "timeout"
+    stage: "process_not_found" / "adb_connecting" / "booting" / "ready" / "timeout" / "state_unknown"
     """
     start_time = time.time()
-
-    # 第一步: 启动实例
-    try:
-        ok, msg = launch_mumu_instance(mumu_manager_path, index)
-        if not ok:
-            return {
-                "success": False,
-                "message": f"启动失败: {msg}",
-                "elapsed": time.time() - start_time,
-                "stage": "launch_failed",
-            }
-    except Exception as e:
-        return {
-            "success": False,
-            "message": f"启动异常: {str(e)}",
-            "elapsed": time.time() - start_time,
-            "stage": "launch_failed",
-        }
-
-    # 第二步: 等待进程和 ADB 就绪
-    port = get_mumu_adb_port(index)
     adb = _find_adb_path(mumu_manager_path)
-    elapsed = 0.0
+    port = get_mumu_adb_port(index)
     stage = "process_not_found"
 
-    while elapsed < timeout:
+    while True:
         time.sleep(check_interval)
         elapsed = time.time() - start_time
+        if elapsed >= timeout:
+            break
 
-        # 检查 MuMuPlayer 进程
-        process_found = False
-        try:
-            r = subprocess.run(
-                ['wmic', 'process', 'where',
-                 "name like '%MuMuPlayer%' or name='MuMuVMMHeadless.exe'",
-                 'get', 'CommandLine'],
-                capture_output=True, text=True, timeout=10,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-            idx_str = str(index)
-            for line in r.stdout.splitlines():
-                if re.search(r'(?<![a-zA-Z0-9])' + re.escape(idx_str) + r'(?![a-zA-Z0-9])', line):
-                    process_found = True
-                    break
-        except Exception as _e:
-            pass
-
-        if not process_found:
+        state = query_mumu_instance_state(mumu_manager_path, index)
+        if not state:
+            stage = "state_unknown"
+            continue
+        if not state.get("is_process_started", False):
             stage = "process_not_found"
             continue
 
         stage = "adb_connecting"
-
-        # 检查 ADB 连接
-        if adb and check_mumu_adb_connection(index, timeout=5, mumu_manager_path=mumu_manager_path):
+        if state.get("is_android_started", False):
             stage = "booting"
 
-        # 检查 boot_completed
-        try:
-            device = f"127.0.0.1:{port}"
-            r = subprocess.run(
-                [adb, "-s", device, "shell", "getprop", "sys.boot_completed"],
-                capture_output=True, text=True, timeout=5,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-            result = (r.stdout or "").strip()
-            if result == "1":
-                return {
-                    "success": True,
-                    "message": f"实例 {index} 已就绪",
-                    "elapsed": elapsed,
-                    "stage": "ready",
-                }
-        except Exception as _e:
-            pass
+        if adb and check_mumu_adb_connection(index, timeout=5, mumu_manager_path=mumu_manager_path):
+            stage = "booting"
+            try:
+                r = subprocess.run(
+                    [adb, "-s", f"127.0.0.1:{port}", "shell", "getprop", "sys.boot_completed"],
+                    capture_output=True, text=True, timeout=8,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                if (r.stdout or "").strip() == "1":
+                    return {
+                        "success": True,
+                        "message": f"实例 {index} 已就绪",
+                        "elapsed": elapsed,
+                        "stage": "ready",
+                    }
+            except Exception:
+                pass
+        elif not adb and state.get("is_android_started", False):
+            # 没有 adb 可用时，is_android_started 即视为就绪
+            return {
+                "success": True,
+                "message": f"实例 {index} 已就绪（无 adb，以 Android 状态为准）",
+                "elapsed": elapsed,
+                "stage": "ready",
+            }
 
     return {
         "success": False,
-        "message": f"等待超时 ({timeout}s)，最后阶段: {stage}",
-        "elapsed": elapsed,
+        "message": f"等待超时 ({int(timeout)}s)，最后阶段: {stage}",
+        "elapsed": time.time() - start_time,
         "stage": "timeout",
     }
+
+
+def launch_mumu_verified(mumu_manager_path, index, timeout=300, check_interval=5,
+                         max_retries=2, on_status=None):
+    """启动 MuMu 实例并校验真正就绪；未就绪自动重启重试。
+    launch 命令返回 0 只代表受理，实例可能起不来——这里等到 boot_completed 才算成功。
+    返回: (success, message, stage)
+    """
+    last_stage = "unknown"
+    last_msg = ""
+    attempts = max_retries + 1
+    for attempt in range(attempts):
+        if on_status:
+            on_status(f"MuMu {index}: " + ("启动中..." if attempt == 0 else f"第 {attempt}/{attempts-1} 次重启重试..."))
+        if attempt == 0:
+            ok, msg = launch_mumu_instance(mumu_manager_path, index)
+            if not ok:
+                last_stage, last_msg = "launch_failed", msg
+                _log_info(f"[MUMU_VERIFY] 实例 {index} launch 失败: {msg}")
+                continue
+        else:
+            ok, msg = restart_mumu_instance(mumu_manager_path, index)
+            if not ok:
+                last_stage, last_msg = "restart_failed", msg
+                _log_info(f"[MUMU_VERIFY] 实例 {index} restart 失败: {msg}")
+                continue
+        res = wait_mumu_ready(mumu_manager_path, index, timeout=timeout,
+                              check_interval=check_interval)
+        if res.get("success"):
+            if on_status:
+                on_status(f"MuMu {index}: 已就绪")
+            return True, res["message"], "ready"
+        last_stage, last_msg = res.get("stage", "timeout"), res.get("message", "")
+        _log_info(f"[MUMU_VERIFY] 实例 {index} 第 {attempt + 1}/{attempts} 次尝试未就绪: {last_msg}")
+    return False, f"启动 {attempts} 次仍未就绪（{last_msg}）", last_stage
+
+
+def launch_mumu_instances_verified(mumu_manager_path, indices, stagger=5,
+                                   timeout=300, max_retries=2, on_status=None):
+    """错峰下发多个实例的启动，并行等待各自就绪，失败自动重启重试。
+    阻塞直到全部实例落定（总时长有上界）。
+    返回: {index: {"ok": bool, "msg": str, "stage": str}}
+    """
+    results = {}
+    lock = threading.Lock()
+
+    def _run(idx):
+        try:
+            ok, msg, stage = launch_mumu_verified(
+                mumu_manager_path, idx, timeout=timeout,
+                check_interval=5, max_retries=max_retries, on_status=on_status)
+        except Exception as e:
+            _log_error(f"[MUMU_VERIFY] 实例 {idx} 校验异常: {e}")
+            ok, msg, stage = False, f"校验异常: {e}", "exception"
+        with lock:
+            results[idx] = {"ok": ok, "msg": msg, "stage": stage}
+
+    indices = list(indices)
+    threads = []
+    for i, idx in enumerate(indices):
+        if i and stagger > 0:
+            time.sleep(stagger)
+        t = threading.Thread(target=_run, args=(idx,), daemon=True)
+        t.start()
+        threads.append(t)
+    # 上界 = 错峰耗时 + (重试+1) * (超时+重启命令余量) + 兜底
+    bound = stagger * max(len(indices) - 1, 0) + (max_retries + 1) * (timeout + 120) + 60
+    deadline = time.time() + bound
+    for t in threads:
+        t.join(timeout=max(1.0, deadline - time.time()))
+    return results
+
+
+def restart_mumu_manager_ui(mumu_manager_path):
+    """重启 MuMu 管理器 UI（MuMuNxMain.exe），修复其“识别不到实例”的显示 bug。
+    只动 UI 进程，不影响模拟器实例与后台服务。
+    返回: (ok, msg)
+    """
+    if not mumu_manager_path or not os.path.isfile(mumu_manager_path):
+        return False, "MuMuManager 路径无效"
+    nx_main = os.path.dirname(mumu_manager_path)
+    nxmain = os.path.join(nx_main, "MuMuNxMain.exe")
+    if not os.path.isfile(nxmain):
+        return False, f"未找到 MuMuNxMain.exe: {nxmain}"
+
+    was_running = False
+    try:
+        # tasklist 输出是系统 GBK：按字节匹配，避免 text=True 在 UTF-8 解码时炸读管线
+        r = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq MuMuNxMain.exe"],
+            capture_output=True, timeout=10,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        was_running = b"MuMuNxMain.exe" in (r.stdout or b"")
+    except Exception as e:
+        _log_error(f"[MUMU_UI] 查询 MuMuNxMain 进程失败: {e}")
+
+    if not was_running:
+        return True, "MuMu 管理器未在运行，无需修复"
+    try:
+        subprocess.run(
+            ["taskkill", "/F", "/IM", "MuMuNxMain.exe"],
+            capture_output=True, timeout=10,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        time.sleep(2)
+    except Exception as e:
+        return False, f"结束 MuMuNxMain 失败: {e}"
+    try:
+        os.startfile(nxmain)
+        _log_info("[MUMU_UI] 已重启 MuMu 管理器 UI")
+        return True, "已重启 MuMu 管理器（模拟器实例不受影响）"
+    except Exception as e:
+        return False, f"拉起 MuMuNxMain 失败: {e}"
 
 
 
@@ -2311,42 +2479,4 @@ def auto_restart_mumu_on_error():
             count += 1
             _auto_click_restart_count += 1
     return count
-
-
-# deprecated: Windows 层弹窗经 EnumWindows 已覆盖，ADB uiautomator 对此场景无效
-def adb_tap_restart_button(adb_port):
-    """通过 ADB uiautomator 在 Android 界面查找并点击「立即重启」按钮。
-    返回 True 表示已点击，False 表示没找到按钮。
-    """
-    adb_cmd = ["adb", "-s", f"127.0.0.1:{adb_port}"]
-    try:
-        subprocess.run(adb_cmd + ["shell", "uiautomator", "dump", "/sdcard/ui.xml"],
-                       timeout=10, capture_output=True)
-        r = subprocess.run(adb_cmd + ["shell", "cat", "/sdcard/ui.xml"],
-                           timeout=10, capture_output=True)
-        raw = r.stdout.decode('utf-8', errors='replace')
-    except Exception:
-        return False
-
-    import re
-    for m in re.finditer(r'text="([^"]*)"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', raw):
-        text = m.group(1)
-        if "\u91cd\u542f" in text:  # 重启
-            x1, y1, x2, y2 = int(m.group(2)), int(m.group(3)), int(m.group(4)), int(m.group(5))
-            cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
-            try:
-                subprocess.run(adb_cmd + ["shell", "input", "tap", str(cx), str(cy)],
-                               timeout=5, capture_output=True)
-                return True
-            except Exception:
-                return False
-    return False
-
-
-def adb_detect_and_restart(index):
-    """检测 MuMu 实例是否有「运行终止」弹窗，有则自动点击重启。"""
-    port = get_mumu_adb_port(index)
-    if not port:
-        return False
-    return adb_tap_restart_button(port)
 
