@@ -85,15 +85,21 @@ Also note the timing expectation: clicking 测试 waits 5 s, then *starts* the g
 
 ## Tests
 
-- `_ui_smoke.py` — headless structural test of the GUI (wheel math, log flushing, widget contracts, tab switching, instance list, dialogs, toast reuse, the real `_on_close` path). Stubs `_lazy_init` so it never probes for emulators or restores snapshots, and points the log at a temp file.
-- `_battest.py` — extracts the backup/restore subroutines out of `关闭VBS.bat` verbatim and exercises them against a scratch `HKCU` key. Never touches DeviceGuard or the real BCD.
-- `_shutdown_flow_test.py` — verifies the shutdown **control flow** with `_force_shutdown_windows`, `subprocess`, `user32`, `advapi32` and `_do_shutdown_countdown` all replaced by recorders. It cannot power off the machine; run it freely. Pass a path to test a different revision, e.g. `_shutdown_flow_test.py _old_version.pyw`, which is how the "exception cancels the shutdown" regression was confirmed.
+All test scripts live in `tests\`. They load the sources from the project root, so run them from anywhere.
+
+- `tests\_ui_smoke.py` — headless structural test of the GUI (wheel math, log flushing, widget contracts, tab switching, instance list, dialogs, toast reuse, the real `_on_close` path). Stubs `_lazy_init` so it never probes for emulators or restores snapshots, and points the log at a temp file.
+- `tests\_battest.py` — extracts the backup/restore subroutines out of `关闭VBS.bat` verbatim and exercises them against a scratch `HKCU` key. Never touches DeviceGuard or the real BCD.
+- `tests\_shutdown_flow_test.py` — verifies the shutdown **control flow** with `_force_shutdown_windows`, `subprocess`, `user32`, `advapi32` and `_do_shutdown_countdown` all replaced by recorders. It cannot power off the machine; run it freely. Pass a path to test a different revision, e.g. `tests\_shutdown_flow_test.py _old_version.pyw`, which is how the "exception cancels the shutdown" regression was confirmed.
+- `tests\_restore_snap_test.py` — restore_snapshot fault-tolerance matrix (cross-engine-version dirs, LDPlayer-less machines, empty/missing snapshots), fully sandboxed in a temp dir.
+- `tests\_test_mumu_verify.py` — MuMu verify + watchdog suite. Sections [1]-[3]/[5] are safe; section [4] really boots MuMu instance 3 and shuts it down again (needs the emulator installed); [6]-[10] exercise the watchdog with stubs (debounce, stuck-boot force-restart, backoff, MuMuNxMain-level recovery).
 
 ```powershell
 .venv\Scripts\python.exe -m py_compile 模拟器管理工具.pyw ld_instance_manager.py
-.venv\Scripts\python.exe _ui_smoke.py
-.venv\Scripts\python.exe _battest.py
-.venv\Scripts\python.exe _shutdown_flow_test.py
+.venv\Scripts\python.exe tests\_ui_smoke.py
+.venv\Scripts\python.exe tests\_battest.py
+.venv\Scripts\python.exe tests\_shutdown_flow_test.py
+.venv\Scripts\python.exe tests\_restore_snap_test.py
+.venv\Scripts\python.exe tests\_test_mumu_verify.py
 ```
 
 ## Threading contract

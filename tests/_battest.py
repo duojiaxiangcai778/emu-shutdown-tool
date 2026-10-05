@@ -11,7 +11,8 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).parent
-SRC = HERE / "关闭VBS.bat"
+ROOT = HERE.parent
+SRC = ROOT / "关闭VBS.bat"
 TEST_KEY = r"HKCU\Software\_VBSSwitchTest"
 SANDBOX = HERE / "_battest_sandbox"
 DRIVER = HERE / "_battest.bat"

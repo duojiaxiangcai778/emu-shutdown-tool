@@ -8,7 +8,7 @@
 import sys, json, shutil, tempfile
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).parent))
+sys.path.insert(0, str(Path(__file__).parent.parent))
 from ld_instance_manager import restore_snapshot
 
 base = Path(tempfile.mkdtemp(prefix="snaptest_"))

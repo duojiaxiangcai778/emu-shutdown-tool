@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-模拟器管理工具 v4.3.1
+模拟器管理工具 v4.4.1
 - 保留全部原有功能：定时任务、模拟器检测、一键关闭
 - 新增优化：优雅关闭（WM_CLOSE → 超时 → 强制）、自动关机、配置备份
 - 新增：雷电模拟器实例管理（自动探测路径、设置编辑、间隔启动、配置快照）
@@ -60,6 +60,12 @@ import traceback as _traceback
 from collections import deque as _deque
 from pathlib import Path as _Path
 
+import socket as _socket
+try:
+    _HOST_TAG = (_socket.gethostname() or "").strip() or "未知设备"
+except Exception:
+    _HOST_TAG = "未知设备"
+
 LOG_BUFFER_MAX = 2000          # 日志面板最多保留的行数
 LOG_FILE_MAX_BYTES = 1_048_576  # 超过 1MB 截断，保留后半段
 
@@ -76,11 +82,11 @@ def _get_log_path():
         return _LOG_FILE
     try:
         if getattr(sys, 'frozen', False):
-            _LOG_FILE = _Path(sys.executable).parent / "模拟器管理工具_运行日志.txt"
+            _LOG_FILE = _Path(sys.executable).parent / f"模拟器管理工具_运行日志_{_HOST_TAG}.txt"
         else:
-            _LOG_FILE = _Path(__file__).parent / "模拟器管理工具_运行日志.txt"
+            _LOG_FILE = _Path(__file__).parent / f"模拟器管理工具_运行日志_{_HOST_TAG}.txt"
     except Exception:
-        _LOG_FILE = _Path("模拟器管理工具_运行日志.txt")
+        _LOG_FILE = _Path(f"模拟器管理工具_运行日志_{_HOST_TAG}.txt")
     return _LOG_FILE
 
 
@@ -104,9 +110,9 @@ def _log_error(context, exc_info=None):
         elif isinstance(exc_info, BaseException):
             exc_info = f"{type(exc_info).__name__}: {exc_info}"
         if exc_info:
-            _log_append(f"[{ts}] [{context}]\n{exc_info}\n---\n")
+            _log_append(f"[{ts}][{_HOST_TAG}] [{context}]\n{exc_info}\n---\n")
         else:
-            _log_append(f"[{ts}] [{context}]\n")
+            _log_append(f"[{ts}][{_HOST_TAG}] [{context}]\n")
     except Exception:
         pass
 
@@ -115,7 +121,7 @@ def _log_info(msg):
     """记录一般信息"""
     try:
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        _log_append(f"[{ts}] {msg}\n")
+        _log_append(f"[{ts}][{_HOST_TAG}] {msg}\n")
     except Exception:
         pass
 
@@ -135,7 +141,7 @@ def _flush_log():
         log_path = _get_log_path()
         # 仅在文件不存在或为空时写入 header
         need_header = (not log_path.is_file()) or log_path.stat().st_size == 0
-        header = f"\n模拟器管理工具 v4.3.1 运行日志\n{'=' * 50}\n" if need_header else ""
+        header = f"\n模拟器管理工具 v4.4.1 运行日志（设备: {_HOST_TAG}）\n{'=' * 50}\n" if need_header else ""
         with log_path.open("a", encoding="utf-8") as f:
             f.write(header + content)
         # 超过 1MB 时截断，保留最后 500KB
@@ -1582,7 +1588,7 @@ def make_scroll_page(parent, bg=BG):
 class EmulatorShutdownApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("模拟器管理工具 v4.4.0")
+        self.root.title("模拟器管理工具 v4.4.1")
         try:
             ico = _get_icon_path()
             if ico:
@@ -1628,6 +1634,11 @@ class EmulatorShutdownApp:
         self._mumu_watch_verify = set()
         self._mumu_watch_miss = {}
         self._mumu_watch_cooldown = {}
+        # 卡启动恢复：进程在但长时间不就绪也要强停重启（2026-10-02 盲区修复）
+        self._mumu_watch_stall = {}      # index -> 首次发现卡启动的时刻
+        self._mumu_fail_streak = {}      # index -> 连续自动恢复失败次数
+        self._mumu_watch_backoff = {}    # index -> 当前恢复冷却秒数（失败翻倍）
+        self._mumu_svc_last_restart = 0.0
         self._mumu_watch_lock = threading.Lock()
         # 路径搜索锁（防止重复启动全盘搜索）
         self._path_search_running = False
@@ -1657,7 +1668,7 @@ class EmulatorShutdownApp:
         """Tk 回调里未捕获的异常：写日志并提示，避免界面像卡死一样毫无反应"""
         try:
             detail = "".join(_traceback.format_exception(exc_type, exc_value, exc_tb))
-            _log_append(f"\n[Tk 回调异常]\n{detail}\n---\n")
+            _log_append(f"\n[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}][{_HOST_TAG}] [Tk 回调异常]\n{detail}\n---\n")
             _flush_log()
         except Exception:
             pass
@@ -1788,7 +1799,7 @@ class EmulatorShutdownApp:
         top_bar.pack(fill="x")
         tk.Label(top_bar, text="模拟器管理工具", font=self.f_title,
                  bg=CARD_TOP, fg=TEXT).pack(side="left", padx=(18, 0), pady=11)
-        tk.Label(top_bar, text="v4.3.1", font=self.f_small,
+        tk.Label(top_bar, text="v4.4.1", font=self.f_small,
                  bg=CARD_TOP, fg=TEXT_LIGHT).pack(side="left", padx=(8, 0), pady=11)
         RoundedButton(top_bar, text="最小化", command=self._minimize_to_tray,
                       bg=SLATE, font=self.f_small, padx=10, pady=2
@@ -4941,6 +4952,9 @@ class EmulatorShutdownApp:
     WATCHDOG_INTERVAL_SEC = 60     # 巡检周期
     WATCHDOG_DEBOUNCE = 2          # 连续 N 个周期确认掉线才动手，防状态抖动误杀
     WATCHDOG_COOLDOWN_SEC = 600    # 同一实例两次自动拉起的最小间隔，防无限重启循环
+    WATCHDOG_STALL_SEC = 600       # 进程在但起不来（卡 booting/adb）持续多久才强停重启
+    WATCHDOG_MAX_BACKOFF = 3600    # 连续恢复失败后的最长冷却
+    WATCHDOG_SVC_COOLDOWN = 3600   # MuMuNxMain 级整体恢复的最小间隔
 
     def _start_mumu_watchdog(self):
         """启动 MuMu 掉线看护线程（daemon，随主进程退出）"""
@@ -4980,7 +4994,7 @@ class EmulatorShutdownApp:
                   f"{sorted(i for i, s in states.items() if s.get('is_process_started')) or '无'}")
 
     def _mumu_watchdog_once(self):
-        """看护单次巡检：期望运行的实例掉线则自动拉起 + 错误弹窗自动点重启"""
+        """看护单次巡检：进程掉线 或 卡在启动阶段 的实例自动恢复 + 错误弹窗自动点重启"""
         if not self._read_launch_verify().get("watchdog", True):
             return
         if not self._mumu_path or self._destroyed:
@@ -4990,48 +5004,99 @@ class EmulatorShutdownApp:
                         if v and i not in self._mumu_watch_verify]
         if not expected:
             return
-        from ld_instance_manager import (query_mumu_states, launch_mumu_verified,
-                                         auto_restart_mumu_on_error)
+        from ld_instance_manager import query_mumu_states, auto_restart_mumu_on_error
         states = query_mumu_states(self._mumu_path)
         now = time.time()
+
+        # 逐实例归类：ready / dead（进程没了）/ stuck（进程在但起不来）。
+        # 只盯进程消失会漏掉"卡 booting/卡 adb"的假活实例——2026-10-02 凌晨
+        # 三实例全部卡启动、看护整轮沉默正是这一盲区。
+        # 就绪判据 = is_android_started（MuMu 权威信号，与 adb 端口无关；
+        # adb 端口按公式推算可能跟实例实际端口不符，不能当门槛）
+        dead, stuck = [], []
         for idx in expected:
             st = states.get(idx) or {}
-            if st.get("is_process_started"):
-                self._mumu_watch_miss[idx] = 0
+            if not st.get("is_process_started", False):
+                self._mumu_watch_stall.pop(idx, None)
+                dead.append(idx)
                 continue
+            self._mumu_watch_miss[idx] = 0
+            if st.get("is_android_started", False):
+                ready = True
+            else:
+                ready = False
+            if ready:
+                self._mumu_watch_stall.pop(idx, None)
+                self._mumu_fail_streak.pop(idx, None)
+                self._mumu_watch_backoff.pop(idx, None)
+            else:
+                stuck.append(idx)
+
+        # 最后手段：全部期望实例都卡在启动、且各自至少强停重启过一次仍失败，
+        # 重启 MuMuNxMain（mainnx 的宿主进程，"-503 mainnx connect failed"即它失联）
+        if (stuck and len(stuck) == len(expected)
+                and all(self._mumu_fail_streak.get(i, 0) >= 1 for i in stuck)
+                and now - self._mumu_svc_last_restart >= self.WATCHDOG_SVC_COOLDOWN):
+            self._mumu_svc_last_restart = now
+            targets = list(stuck)
+            _log_info(f"[WATCHDOG] 实例 {targets} 全部卡在启动且单实例恢复无效，"
+                      f"重启 MuMuNxMain 后统一拉起")
+            for i in targets:
+                with self._mumu_watch_lock:
+                    self._mumu_watch_verify.add(i)      # 服务恢复期间看护让路
+                    self._mumu_watch_cooldown[i] = now
+
+            def _svc_fix(ts=list(targets)):
+                from ld_instance_manager import (restart_mumu_manager_ui,
+                                                 force_stop_mumu_instance,
+                                                 launch_mumu_instance, wait_mumu_ready)
+                try:
+                    _sok, _smsg = restart_mumu_manager_ui(self._mumu_path)
+                    _log_info(f"[WATCHDOG] MuMuNxMain 重启: {_smsg}")
+                except Exception as _e:
+                    _log_error(f"[WATCHDOG] MuMuNxMain 重启异常: {_e}")
+                time.sleep(5)
+                for i in ts:
+                    if self._destroyed:
+                        return
+                    force_stop_mumu_instance(self._mumu_path, i, wait_death=20)
+                    launch_mumu_instance(self._mumu_path, i)
+                    res = wait_mumu_ready(self._mumu_path, i, timeout=300,
+                                          check_interval=5, stall_timeout=180)
+                    _ok = bool(res.get("success"))
+                    with self._mumu_watch_lock:
+                        self._mumu_watch_verify.discard(i)
+                        if _ok:
+                            self._mumu_fail_streak.pop(i, None)
+                            self._mumu_watch_backoff.pop(i, None)
+                            self._mumu_watch_stall.pop(i, None)
+                        else:
+                            self._mumu_fail_streak[i] = self._mumu_fail_streak.get(i, 0) + 1
+                    _log_info(f"[WATCHDOG] 服务级恢复 MuMu {i}: "
+                              f"{'成功' if _ok else res.get('message', '未知结果')}")
+                    if not self._destroyed:
+                        self.root.after(0, lambda s=_ok, m=res.get('message', ''), ii=i:
+                                        self._toast("MuMu 看护" if s else "MuMu 看护失败",
+                                                    f"实例 {ii}: {m}", 6000))
+            threading.Thread(target=_svc_fix, daemon=True).start()
+            return
+
+        for idx in dead:
             miss = self._mumu_watch_miss.get(idx, 0) + 1
             self._mumu_watch_miss[idx] = miss
             if miss < self.WATCHDOG_DEBOUNCE:
                 continue
-            if now - self._mumu_watch_cooldown.get(idx, 0) < self.WATCHDOG_COOLDOWN_SEC:
+            if now - self._mumu_watch_cooldown.get(idx, 0) < self._mumu_watch_backoff.get(idx, self.WATCHDOG_COOLDOWN_SEC):
                 continue
-            self._mumu_watch_cooldown[idx] = now
-            _log_info(f"[WATCHDOG] MuMu {idx} 掉线（期望运行中），自动重启")
-            if not self._destroyed:
-                self.root.after(0, lambda i=idx: self._toast(
-                    "MuMu 看护", f"实例 {i} 掉线，正在自动重启…", 5000))
-            with self._mumu_watch_lock:
-                self._mumu_watch_verify.add(idx)
-
-            def _fix(i=idx):
-                ok, msg = False, ""
-                try:
-                    _verify = self._read_launch_verify()
-                    ok, msg, _stage = launch_mumu_verified(
-                        self._mumu_path, i,
-                        timeout=_verify.get("timeout", 300), max_retries=1)
-                except Exception as _e:
-                    msg = str(_e)
-                    _log_error(f"[WATCHDOG] MuMu {i} 自动重启异常: {_e}")
-                with self._mumu_watch_lock:
-                    self._mumu_watch_verify.discard(i)
-                _log_info(f"[WATCHDOG] MuMu {i} 自动重启{'成功' if ok else '失败'}: {msg}")
-                if not self._destroyed:
-                    self.root.after(0, lambda s=ok, m=msg, ii=i: self._toast(
-                        "MuMu 看护" if s else "MuMu 看护失败", f"实例 {ii}: {m}", 6000))
-                    if ok:
-                        self._schedule_rescan(500)
-            threading.Thread(target=_fix, daemon=True).start()
+            self._trigger_mumu_recovery(idx, now, stuck_boot=False)
+        for idx in stuck:
+            first = self._mumu_watch_stall.setdefault(idx, now)
+            stuck_for = now - first
+            if stuck_for < self.WATCHDOG_STALL_SEC:
+                continue
+            if now - self._mumu_watch_cooldown.get(idx, 0) < self._mumu_watch_backoff.get(idx, self.WATCHDOG_COOLDOWN_SEC):
+                continue
+            self._trigger_mumu_recovery(idx, now, stuck_boot=True, stuck_for=stuck_for)
         # 错误弹窗（运行终止/启动失败等）自动点「重启」按钮（有会话级点击上限防循环）
         try:
             clicked = auto_restart_mumu_on_error()
@@ -5039,6 +5104,56 @@ class EmulatorShutdownApp:
                 _log_info(f"[WATCHDOG] 自动点击 MuMu 错误弹窗重启按钮 x{clicked}")
         except Exception as _e:
             _log_error(f"[WATCHDOG] 弹窗扫描异常: {_e}")
+
+    def _trigger_mumu_recovery(self, idx, now, stuck_boot, stuck_for=0):
+        """拉起单个实例的恢复线程：登记防抖/冷却后，后台强停+校验启动"""
+        if stuck_boot:
+            _log_info(f"[WATCHDOG] MuMu {idx} 卡在启动状态 {int(stuck_for)}s，强停重启")
+            tip = "卡在启动，强停重启"
+        else:
+            _log_info(f"[WATCHDOG] MuMu {idx} 掉线（期望运行中），自动重启")
+            tip = "掉线，正在自动重启"
+        self._mumu_watch_cooldown[idx] = now
+        if not self._destroyed:
+            self.root.after(0, lambda i=idx, t=tip: self._toast("MuMu 看护", f"实例 {i} {t}…", 5000))
+        with self._mumu_watch_lock:
+            self._mumu_watch_verify.add(idx)
+
+        def _fix(i=idx, was_stuck=stuck_boot):
+            ok, msg = False, ""
+            try:
+                from ld_instance_manager import launch_mumu_verified
+                _verify = self._read_launch_verify()
+                if was_stuck:
+                    from ld_instance_manager import force_stop_mumu_instance
+                    _sok, _smsg = force_stop_mumu_instance(self._mumu_path, i)
+                    _log_info(f"[WATCHDOG] MuMu {i} 强停: {_smsg}")
+                ok, msg, _stage = launch_mumu_verified(
+                    self._mumu_path, i,
+                    timeout=_verify.get("timeout", 300), max_retries=1)
+            except Exception as _e:
+                msg = str(_e)
+                _log_error(f"[WATCHDOG] MuMu {i} 自动重启异常: {_e}")
+            with self._mumu_watch_lock:
+                self._mumu_watch_verify.discard(i)
+                if ok:
+                    self._mumu_fail_streak.pop(i, None)
+                    self._mumu_watch_backoff.pop(i, None)
+                    self._mumu_watch_stall.pop(i, None)
+                else:
+                    streak = self._mumu_fail_streak.get(i, 0) + 1
+                    self._mumu_fail_streak[i] = streak
+                    # 连续失败翻倍拉长冷却，避免整夜无限重启循环
+                    self._mumu_watch_backoff[i] = min(
+                        self.WATCHDOG_COOLDOWN_SEC * (2 ** max(streak - 1, 0)),
+                        self.WATCHDOG_MAX_BACKOFF)
+            _log_info(f"[WATCHDOG] MuMu {i} 自动重启{'成功' if ok else '失败'}: {msg}")
+            if not self._destroyed:
+                self.root.after(0, lambda s=ok, m=msg, ii=i: self._toast(
+                    "MuMu 看护" if s else "MuMu 看护失败", f"实例 {ii}: {m}", 6000))
+                if ok:
+                    self._schedule_rescan(500)
+        threading.Thread(target=_fix, daemon=True).start()
 
     def _mumu_fix_manager_ui(self):
         """一键修复 MuMu 管理器「识别不到实例」：只重启管理器 UI，不动实例"""
@@ -5638,7 +5753,7 @@ def main():
     except Exception:
         try:
             tb = _traceback.format_exc()
-            _log_append(f"\n{tb}\n")
+            _log_append(f"\n[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}][{_HOST_TAG}] [主循环异常]\n{tb}\n")
             _flush_log()
         except Exception:
             pass

@@ -16,6 +16,8 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).parent
+ROOT = HERE.parent
+sys.path.insert(0, str(ROOT))
 FAILS = []
 
 
@@ -28,7 +30,7 @@ def check(name, cond, detail=""):
         FAILS.append(name)
 
 
-TARGET = Path(sys.argv[1]) if len(sys.argv) > 1 else HERE / "模拟器管理工具.pyw"
+TARGET = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "模拟器管理工具.pyw"
 loader = importlib.machinery.SourceFileLoader("emutool", str(TARGET))
 spec = importlib.util.spec_from_loader("emutool", loader)
 mod = importlib.util.module_from_spec(spec)

@@ -12,7 +12,7 @@ __pycache__/
 # Runtime generated
 tasks_config.json
 crash.log
-*_运行日志.txt
+*_运行日志*.txt
 
 # Instance config (generated per-machine)
 instance_config.json

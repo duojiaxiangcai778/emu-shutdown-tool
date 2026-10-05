@@ -12,6 +12,8 @@ import tkinter as tk
 from pathlib import Path
 
 HERE = Path(__file__).parent
+ROOT = HERE.parent
+sys.path.insert(0, str(ROOT))
 FAILS = []
 
 
@@ -25,7 +27,7 @@ def check(name, cond, detail=""):
 
 
 # ---- 载入被测模块（不执行 main） ----
-loader = importlib.machinery.SourceFileLoader("emutool", str(HERE / "模拟器管理工具.pyw"))
+loader = importlib.machinery.SourceFileLoader("emutool", str(ROOT / "模拟器管理工具.pyw"))
 spec = importlib.util.spec_from_loader("emutool", loader)
 mod = importlib.util.module_from_spec(spec)
 sys.modules["emutool"] = mod
@@ -109,7 +111,8 @@ app.launch_interval_var.set("abc")
 check("非法输入保留上一个合法值", app._read_launch_interval() == 9,
       app._read_launch_interval())
 app.launch_interval_var.set("-3")
-check("负数被夹到 0", app._read_launch_interval() == 0, app._read_launch_interval())
+check("负数被夹到 0", app._read_launch_interval() == 0,
+      app._read_launch_interval())
 app.launch_interval_var.set("7")
 
 check("窗口标题", "模拟器管理工具" in root.title(), root.title())

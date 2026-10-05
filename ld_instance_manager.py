@@ -1317,15 +1317,29 @@ def apply_all_fixes():
 # ============================================================
 
 # 本地日志（兼容主文件的 _log_error，独立打包时也有）
+def _host_tag():
+    """设备名标签：多台机器的日志同步/汇总时能区分来源"""
+    import socket
+    try:
+        return (socket.gethostname() or "").strip() or "未知设备"
+    except Exception:
+        return "未知设备"
+
+
+def _runtime_log_path():
+    """运行日志路径：exe/模块同级，文件名带设备名，与主程序保持同一文件"""
+    if getattr(sys, 'frozen', False):
+        _dir = os.path.dirname(os.path.abspath(sys.executable))
+    else:
+        _dir = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(_dir, f"模拟器管理工具_运行日志_{_host_tag()}.txt")
+
+
 def _log_error(context, exc_info=None):
     """写入错误日志到 exe 同级目录"""
     import traceback
     try:
-        if getattr(sys, 'frozen', False):
-            _dir = os.path.dirname(os.path.abspath(sys.executable))
-        else:
-            _dir = os.path.dirname(os.path.abspath(__file__))
-        log_path = os.path.join(_dir, "模拟器管理工具_运行日志.txt")
+        log_path = _runtime_log_path()
         if exc_info is None:
             exc_info = traceback.format_exc()
             # 不在异常上下文里调用时会拿到 "NoneType: None"，别写进日志当噪声
@@ -1336,24 +1350,20 @@ def _log_error(context, exc_info=None):
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         with open(log_path, 'a', encoding='utf-8') as f:
             if exc_info:
-                f.write(f"[{ts}] [{context}]\n{exc_info}\n---\n")
+                f.write(f"[{ts}][{_host_tag()}] [{context}]\n{exc_info}\n---\n")
             else:
-                f.write(f"[{ts}] [{context}]\n")
-    except Exception as _e:
+                f.write(f"[{ts}][{_host_tag()}] [{context}]\n")
+    except Exception:
         pass
 
 
 def _log_info(msg):
     """记录一般信息"""
     try:
-        if getattr(sys, 'frozen', False):
-            _dir = os.path.dirname(os.path.abspath(sys.executable))
-        else:
-            _dir = os.path.dirname(os.path.abspath(__file__))
-        log_path = os.path.join(_dir, "模拟器管理工具_运行日志.txt")
+        log_path = _runtime_log_path()
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         with open(log_path, 'a', encoding='utf-8') as f:
-            f.write(f"[{ts}] {msg}\n")
+            f.write(f"[{ts}][{_host_tag()}] {msg}\n")
     except Exception:
         pass
 
@@ -1913,10 +1923,11 @@ def get_mumu_adb_port(index):
     return 16384 + (idx * 32)
 
 
-def check_mumu_adb_connection(index, timeout=10, mumu_manager_path=None):
+def check_mumu_adb_connection(index, timeout=10, mumu_manager_path=None, port=None):
     """
     检查 MuMu 实例是否可以通过 ADB 连接。
     用 adb connect 127.0.0.1:<port> 尝试连接。
+    port: 实例真实 adb 端口；不传则按 MuMu 12 默认规则推算（可能与实际不符）。
     返回: True=连接成功, False=失败或超时
     """
     adb = _find_adb_path(mumu_manager_path)
@@ -1924,7 +1935,10 @@ def check_mumu_adb_connection(index, timeout=10, mumu_manager_path=None):
         _log_error("[MUMU_ADB] 未找到 adb.exe")
         return False
 
-    port = get_mumu_adb_port(index)
+    try:
+        port = int(port) if port else get_mumu_adb_port(index)
+    except (ValueError, TypeError):
+        port = get_mumu_adb_port(index)
     target = f"127.0.0.1:{port}"
 
     try:
@@ -2035,6 +2049,27 @@ def query_mumu_states(mumu_manager_path, timeout=15):
         return {}
 
 
+def force_stop_mumu_instance(mumu_manager_path, index, wait_death=30):
+    """强停单个实例并确认进程真正退出（重启卡死实例前必须先做到这一步）。
+    control shutdown 对卡死实例可能只是"受理"，所以轮询状态确认；
+    对已死实例 shutdown 会报错，不构成失败。
+    返回: (stopped: bool, message: str)
+    """
+    ok, msg = shutdown_mumu_instance(mumu_manager_path, index)
+    if not ok:
+        _log_info(f"[MUMU_STOP] 实例 {index} shutdown 下发结果: {msg}")
+    deadline = time.time() + wait_death
+    while time.time() < deadline:
+        st = query_mumu_instance_state(mumu_manager_path, index)
+        if not st or not st.get("is_process_started", False):
+            return True, "实例已停止"
+        time.sleep(3)
+    st = query_mumu_instance_state(mumu_manager_path, index) or {}
+    if not st.get("is_process_started", False):
+        return True, "实例已停止"
+    return False, "shutdown 已下发但进程未退出"
+
+
 def restart_mumu_instance(mumu_manager_path, index):
     """重启单个 MuMu 实例（control restart，失败退化为 shutdown+launch）。
     返回: (success, message)
@@ -2067,16 +2102,27 @@ def restart_mumu_instance(mumu_manager_path, index):
     return launch_mumu_instance(mumu_manager_path, index)
 
 
-def wait_mumu_ready(mumu_manager_path, index, timeout=300, check_interval=5):
+def wait_mumu_ready(mumu_manager_path, index, timeout=300, check_interval=5,
+                    stall_timeout=180):
     """等待 MuMu 实例完全就绪（只轮询校验，不发起启动）。
-    流程: MuMuManager info 进程状态 → is_android_started → ADB boot_completed
+
+    就绪判据（满足其一即返回成功）：
+      * MuMuManager 的 is_android_started=True —— 权威信号，与 adb 端口无关；
+        2026-10-02 实例 2 的教训：adb 端口按公式推算可能跟实际不符，
+        拿 adb 做硬门槛会把 MuMu 自己都判定"已启动"的实例误杀
+      * adb getprop sys.boot_completed == 1 —— 辅助信号；adb 连不上不影响判定
+
+    同一 (阶段, adb连通) 组合持续 stall_timeout 秒无任何变化，视为停滞，
+    提前放弃本轮等待（正常启动阶段一定会推进，卡死等满超时只是白烧时间）。
     返回: {"success": bool, "message": str, "elapsed": float, "stage": str}
-    stage: "process_not_found" / "adb_connecting" / "booting" / "ready" / "timeout" / "state_unknown"
+    stage: "process_not_found" / "adb_connecting" / "ready" / "timeout"
+           / "state_unknown" / "stalled_*"
     """
     start_time = time.time()
     adb = _find_adb_path(mumu_manager_path)
-    port = get_mumu_adb_port(index)
     stage = "process_not_found"
+    last_sig = None
+    last_progress = 0.0
 
     while True:
         time.sleep(check_interval)
@@ -2087,39 +2133,52 @@ def wait_mumu_ready(mumu_manager_path, index, timeout=300, check_interval=5):
         state = query_mumu_instance_state(mumu_manager_path, index)
         if not state:
             stage = "state_unknown"
-            continue
-        if not state.get("is_process_started", False):
+        elif not state.get("is_process_started", False):
             stage = "process_not_found"
-            continue
-
-        stage = "adb_connecting"
-        if state.get("is_android_started", False):
-            stage = "booting"
-
-        if adb and check_mumu_adb_connection(index, timeout=5, mumu_manager_path=mumu_manager_path):
-            stage = "booting"
-            try:
-                r = subprocess.run(
-                    [adb, "-s", f"127.0.0.1:{port}", "shell", "getprop", "sys.boot_completed"],
-                    capture_output=True, text=True, timeout=8,
-                    creationflags=subprocess.CREATE_NO_WINDOW,
-                )
-                if (r.stdout or "").strip() == "1":
-                    return {
-                        "success": True,
-                        "message": f"实例 {index} 已就绪",
-                        "elapsed": elapsed,
-                        "stage": "ready",
-                    }
-            except Exception:
-                pass
-        elif not adb and state.get("is_android_started", False):
-            # 没有 adb 可用时，is_android_started 即视为就绪
+        elif state.get("is_android_started", False):
             return {
                 "success": True,
-                "message": f"实例 {index} 已就绪（无 adb，以 Android 状态为准）",
+                "message": f"实例 {index} 已就绪",
                 "elapsed": elapsed,
                 "stage": "ready",
+            }
+        else:
+            stage = "adb_connecting"
+
+        # 辅助确认：android 标志还没翻转时，adb 侧 boot_completed=1 也算就绪
+        adb_ok = False
+        if (state and state.get("is_process_started", False) and adb):
+            real_port = state.get("adb_port") or get_mumu_adb_port(index)
+            if check_mumu_adb_connection(index, timeout=5,
+                                         mumu_manager_path=mumu_manager_path,
+                                         port=real_port):
+                adb_ok = True
+                try:
+                    r = subprocess.run(
+                        [adb, "-s", f"127.0.0.1:{real_port}", "shell", "getprop", "sys.boot_completed"],
+                        capture_output=True, text=True, timeout=8,
+                        creationflags=subprocess.CREATE_NO_WINDOW,
+                    )
+                    if (r.stdout or "").strip() == "1":
+                        return {
+                            "success": True,
+                            "message": f"实例 {index} 已就绪（adb 确认）",
+                            "elapsed": elapsed,
+                            "stage": "ready",
+                        }
+                except Exception:
+                    pass
+
+        sig = (stage, adb_ok)
+        if sig != last_sig:
+            last_sig = sig
+            last_progress = elapsed
+        elif elapsed - last_progress >= stall_timeout:
+            return {
+                "success": False,
+                "message": f"状态 {stage} 已停滞 {int(elapsed - last_progress)}s，提前放弃本轮等待",
+                "elapsed": elapsed,
+                "stage": f"stalled_{stage}",
             }
 
     return {
@@ -2149,10 +2208,14 @@ def launch_mumu_verified(mumu_manager_path, index, timeout=300, check_interval=5
                 _log_info(f"[MUMU_VERIFY] 实例 {index} launch 失败: {msg}")
                 continue
         else:
-            ok, msg = restart_mumu_instance(mumu_manager_path, index)
+            # 重试前先强停并确认进程退出：对卡死实例 control restart 只会被"受理"，
+            # 并不真正重启（卡 booting / mainnx 失联时尤其如此），必须杀干净再拉起
+            _stopped, _smsg = force_stop_mumu_instance(mumu_manager_path, index)
+            _log_info(f"[MUMU_VERIFY] 实例 {index} 重试前强停: {_smsg}")
+            ok, msg = launch_mumu_instance(mumu_manager_path, index)
             if not ok:
-                last_stage, last_msg = "restart_failed", msg
-                _log_info(f"[MUMU_VERIFY] 实例 {index} restart 失败: {msg}")
+                last_stage, last_msg = "launch_failed", msg
+                _log_info(f"[MUMU_VERIFY] 实例 {index} launch 失败: {msg}")
                 continue
         res = wait_mumu_ready(mumu_manager_path, index, timeout=timeout,
                               check_interval=check_interval)
