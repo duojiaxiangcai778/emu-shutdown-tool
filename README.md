@@ -66,4 +66,4 @@ python -m pip install pyinstaller psutil
 
 ## 许可
 
-暂未指定开源许可证。公开仓库仅代表代码可见，不等同于授予任意复制、修改和分发权利。
+本项目的原创内容按 [MIT + NO CLAUDE（MITNC-1.0）](LICENSE) 授权。第三方组件和素材仍适用各自的许可。
